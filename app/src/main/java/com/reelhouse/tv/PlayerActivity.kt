@@ -30,6 +30,7 @@ import androidx.media3.exoplayer.ExoPlayer
 import androidx.media3.exoplayer.source.DefaultMediaSourceFactory
 import androidx.media3.ui.PlayerView
 import com.reelhouse.tv.data.ContinueEntry
+import com.reelhouse.tv.data.Downloads
 import com.reelhouse.tv.data.Prefs
 import com.reelhouse.tv.data.SyncManager
 import com.reelhouse.tv.data.USER_AGENT
@@ -172,7 +173,10 @@ class PlayerActivity : ComponentActivity() {
                 finish()
                 return
             }
-            start(url, null, intent.getLongExtra(EXTRA_START, 0L))
+            // Play the downloaded copy when there is one; the stream is the fallback if the file won't play.
+            val local = intent.getStringExtra(EXTRA_KEY)?.let { Downloads(this).localFile(it) }
+            if (local != null) start(android.net.Uri.fromFile(local).toString(), url, intent.getLongExtra(EXTRA_START, 0L))
+            else start(url, null, intent.getLongExtra(EXTRA_START, 0L))
             handler.postDelayed(autosave, 30_000)
             val title = intent.getStringExtra(EXTRA_TITLE).orEmpty()
             val sub = intent.getStringExtra(EXTRA_SUBTITLE)
@@ -210,7 +214,7 @@ class PlayerActivity : ComponentActivity() {
         val fb = fallback
         if (!usedFallback && fb != null) {
             usedFallback = true
-            player.setMediaItem(MediaItem.fromUri(fb), C.TIME_UNSET)
+            player.setMediaItem(MediaItem.fromUri(fb), if (live) C.TIME_UNSET else player.currentPosition)
             player.prepare()
             return
         }

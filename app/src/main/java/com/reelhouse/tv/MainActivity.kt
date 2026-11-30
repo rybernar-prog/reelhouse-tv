@@ -68,6 +68,8 @@ import com.reelhouse.tv.ui.MyListScreen
 import com.reelhouse.tv.ui.Palette
 import com.reelhouse.tv.ui.SearchScreen
 import com.reelhouse.tv.ui.SettingsScreen
+import com.reelhouse.tv.ui.DownloadsScreen
+import com.reelhouse.tv.data.DlState
 import com.reelhouse.tv.ui.fieldColors
 import androidx.lifecycle.lifecycleScope
 import kotlinx.coroutines.Job
@@ -92,7 +94,19 @@ class MainActivity : ComponentActivity() {
                     when (val p = vm.phase) {
                         Phase.Login -> LoginScreen(vm)
                         Phase.Loading -> LoadingScreen()
-                        is Phase.Error -> ErrorScreen(p.message, onRetry = { vm.load() }, onSignOut = { vm.logout() })
+                        is Phase.Error -> if (vm.offlineDownloads) {
+                            BackHandler { vm.offlineDownloads = false }
+                            DownloadsScreen(vm, offline = true)
+                        } else {
+                            ErrorScreen(
+                                p.message,
+                                onRetry = { vm.load() },
+                                onSignOut = { vm.logout() },
+                                onDownloads = if (vm.downloadMap.values.any { it.state == DlState.DONE }) {
+                                    { vm.offlineDownloads = true }
+                                } else null,
+                            )
+                        }
                         Phase.Ready -> MainScreen(vm)
                     }
                 }
@@ -116,15 +130,26 @@ class MainActivity : ComponentActivity() {
                 delay(120_000)
             }
         }
+        // Keeps download progress current; quick while something is downloading, slow otherwise.
+        downloadLoop?.cancel()
+        downloadLoop = lifecycleScope.launch {
+            while (true) {
+                vm.refreshDownloads()
+                delay(if (vm.hasActiveDownloads) 1_500 else 15_000)
+            }
+        }
     }
 
     override fun onStop() {
         super.onStop()
         syncLoop?.cancel()
         syncLoop = null
+        downloadLoop?.cancel()
+        downloadLoop = null
     }
 
     private var syncLoop: Job? = null
+    private var downloadLoop: Job? = null
 }
 
 @Composable
@@ -157,6 +182,7 @@ private fun MainScreen(vm: AppViewModel) {
                         Tab.LIVE -> LiveScreen(vm)
                         Tab.SEARCH -> SearchScreen(vm)
                         Tab.MYLIST -> MyListScreen(vm)
+                        Tab.DOWNLOADS -> DownloadsScreen(vm)
                         Tab.SETTINGS -> SettingsScreen(vm)
                     }
                 }
@@ -335,7 +361,7 @@ private fun LoadingScreen() {
 }
 
 @Composable
-private fun ErrorScreen(message: String, onRetry: () -> Unit, onSignOut: () -> Unit) {
+private fun ErrorScreen(message: String, onRetry: () -> Unit, onSignOut: () -> Unit, onDownloads: (() -> Unit)?) {
     val first = remember { FocusRequester() }
     val isTv = LocalIsTv.current
     LaunchedEffect(Unit) {
@@ -354,9 +380,15 @@ private fun ErrorScreen(message: String, onRetry: () -> Unit, onSignOut: () -> U
         Spacer(Modifier.height(10.dp))
         Text(message, color = Palette.Muted, fontSize = 16.sp, textAlign = TextAlign.Center)
         Spacer(Modifier.height(24.dp))
-        Row(horizontalArrangement = Arrangement.spacedBy(14.dp)) {
+        val buttons: @Composable () -> Unit = {
             ActionButton("Try again", onClick = onRetry, primary = true, requester = first)
+            if (onDownloads != null) ActionButton("⬇  Watch downloads", onClick = onDownloads)
             ActionButton("Sign out", onClick = onSignOut)
+        }
+        if (isTv) {
+            Row(horizontalArrangement = Arrangement.spacedBy(14.dp)) { buttons() }
+        } else {
+            Column(verticalArrangement = Arrangement.spacedBy(10.dp), horizontalAlignment = Alignment.CenterHorizontally) { buttons() }
         }
     }
 }

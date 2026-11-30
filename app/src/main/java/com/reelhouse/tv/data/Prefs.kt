@@ -13,6 +13,11 @@ class Prefs(ctx: Context) {
         get() = sp.getString("sync_code", null)
         set(v) = sp.edit().putString("sync_code", v).apply()
 
+    init {
+        // AI search was removed; don't keep its API key around.
+        if (sp.contains("ai_key") || sp.contains("ai_model")) sp.edit().remove("ai_key").remove("ai_model").apply()
+    }
+
     var lastSync: Long
         get() = sp.getLong("sync_last", 0L)
         set(v) = sp.edit().putLong("sync_last", v).apply()
@@ -28,14 +33,6 @@ class Prefs(ctx: Context) {
             else e.putString("server", v.server).putString("user", v.user).putString("pass", v.pass)
             e.apply()
         }
-
-    var aiKey: String
-        get() = sp.getString("ai_key", "") ?: ""
-        set(v) = sp.edit().putString("ai_key", v.trim()).apply()
-
-    var aiModel: String
-        get() = sp.getString("ai_model", MODEL_FAST) ?: MODEL_FAST
-        set(v) = sp.edit().putString("ai_model", v).apply()
 
     val liveFormat: String get() = sp.getString("live_fmt", "ts") ?: "ts"
 

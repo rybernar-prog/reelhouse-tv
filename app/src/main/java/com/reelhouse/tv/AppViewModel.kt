@@ -10,12 +10,13 @@ import androidx.compose.runtime.setValue
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import com.reelhouse.tv.data.Account
-import com.reelhouse.tv.data.AiSearch
-import com.reelhouse.tv.data.Catalog
 import com.reelhouse.tv.data.Category
 import com.reelhouse.tv.data.Channel
 import com.reelhouse.tv.data.ContinueEntry
 import com.reelhouse.tv.data.Details
+import com.reelhouse.tv.data.DlState
+import com.reelhouse.tv.data.DownloadItem
+import com.reelhouse.tv.data.Downloads
 import com.reelhouse.tv.data.EpgEntry
 import com.reelhouse.tv.data.Episode
 import com.reelhouse.tv.data.Kind
@@ -42,7 +43,7 @@ import java.util.Date
 
 enum class Tab(val label: String) {
     HOME("Home"), MOVIES("Movies"), SERIES("Series"), LIVE("Live TV"),
-    SEARCH("Search"), MYLIST("My List"), SETTINGS("Settings")
+    SEARCH("Search"), MYLIST("My List"), DOWNLOADS("Downloads"), SETTINGS("Settings")
 }
 
 sealed interface Phase {
@@ -136,26 +137,19 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
     var liveFormat by mutableStateOf(prefs.liveFormat)
         private set
 
-    // ---------- AI search state ----------
-    var aiMode by mutableStateOf(false)
-    var aiQuery by mutableStateOf("")
-    var aiResults by mutableStateOf(emptyList<Pair<Title, String>>())
+    // ---------- Downloads state ----------
+    val downloads = Downloads(app)
+    /** Downloads by item key (movie "M:id" or episode "E:id"). */
+    var downloadMap by mutableStateOf(emptyMap<String, DownloadItem>())
         private set
-    var aiLoading by mutableStateOf(false)
+    var downloadFree by mutableStateOf(0L)
         private set
-    var aiError by mutableStateOf<String?>(null)
+    var downloadUsed by mutableStateOf(0L)
         private set
-    var aiAsked by mutableStateOf<String?>(null)
+    var allowMobileDownloads by mutableStateOf(downloads.allowMobileData)
         private set
-    var aiKeySet by mutableStateOf(prefs.aiKey.isNotBlank())
-        private set
-    var aiKeyHint by mutableStateOf(keyHint(prefs.aiKey))
-        private set
-    var aiModel by mutableStateOf(prefs.aiModel)
-        private set
-    var catalog by mutableStateOf<Catalog?>(null)
-        private set
-    private var aiJob: Job? = null
+    /** Shows the Downloads list when the library can't load (e.g. the server is down). */
+    var offlineDownloads by mutableStateOf(false)
 
     // ---------- Sync state ----------
     var syncCode by mutableStateOf(prefs.syncCode)
@@ -218,6 +212,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
 
     fun load() {
         val a = api ?: run { phase = Phase.Login; return }
+        offlineDownloads = false
         phase = Phase.Loading
         viewModelScope.launch {
             try {
@@ -234,7 +229,6 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
                     }
                 }
                 withContext(Dispatchers.Default) { index(lib) }
-                catalog = withContext(Dispatchers.Default) { Catalog.build(lib.movies, lib.series) }
                 applyAuth(a.account, lib.auth)
                 movies = lib.movies
                 series = lib.series
@@ -298,7 +292,6 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         titleIndex = emptyMap(); allChannels = emptyList(); channelIndex = emptyMap(); channelsByCat = emptyMap()
         detailCache.clear(); epg.clear(); epgFetched.clear()
         heroTitle = null; heroDetails = null; detailsFor = null
-        catalog = null; aiResults = emptyList(); aiAsked = null; aiError = null
         tab = Tab.HOME
         phase = Phase.Login
     }
@@ -506,55 +499,6 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         )
     }
 
-    // ---------- AI search ----------
-
-    private fun keyHint(k: String): String? =
-        k.takeIf { it.isNotBlank() }?.let { if (it.length > 12) it.take(7) + "…" + it.takeLast(4) else "saved" }
-
-    fun saveAiKey(k: String) {
-        prefs.aiKey = k
-        aiKeySet = k.isNotBlank()
-        aiKeyHint = keyHint(k.trim())
-    }
-
-    fun chooseAiModel(m: String) {
-        prefs.aiModel = m
-        aiModel = m
-    }
-
-    fun askAi(q: String = aiQuery) {
-        val query = q.trim()
-        if (query.isEmpty()) return
-        aiQuery = query
-        val cat = catalog
-        if (cat == null || cat.count == 0) {
-            aiError = "Your library hasn't loaded yet."
-            return
-        }
-        if (!aiKeySet) {
-            aiError = "Add your Claude API key in Settings to use AI search."
-            return
-        }
-        aiJob?.cancel()
-        aiLoading = true
-        aiError = null
-        aiResults = emptyList()
-        aiAsked = query
-        aiJob = viewModelScope.launch {
-            try {
-                val hits = withContext(Dispatchers.IO) { AiSearch(prefs.aiKey, prefs.aiModel).ask(cat, query) }
-                aiResults = hits.mapNotNull { h -> cat.byId[h.id]?.let { it to h.reason } }
-                if (aiResults.isEmpty()) aiError = "Nothing in your library matched that. Try describing it differently."
-            } catch (e: CancellationException) {
-                throw e
-            } catch (e: Exception) {
-                aiError = e.message ?: "AI search failed."
-            } finally {
-                aiLoading = false
-            }
-        }
-    }
-
     // ---------- Cross-device sync ----------
 
     /** Pulls and pushes watch progress, watched marks, My List and last-played episodes. */
@@ -607,6 +551,113 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         prefs.syncCode = null
         syncCode = null
         syncError = null
+    }
+
+    // ---------- Downloads ----------
+
+    val hasActiveDownloads: Boolean
+        get() = downloadMap.values.any { it.state == DlState.QUEUED || it.state == DlState.RUNNING }
+
+    fun refreshDownloads() {
+        viewModelScope.launch {
+            val (list, free, used) = withContext(Dispatchers.IO) {
+                Triple(downloads.refresh(), downloads.freeBytes(), downloads.usedBytes())
+            }
+            downloadMap = list.associateBy { it.key }
+            downloadFree = free
+            downloadUsed = used
+        }
+    }
+
+    private fun queueDownloads(items: List<DownloadItem>) {
+        viewModelScope.launch {
+            withContext(Dispatchers.IO) { downloads.enqueue(items) }
+            refreshDownloads()
+        }
+    }
+
+    fun downloadMovie(t: Title, d: Details?) {
+        val a = api ?: return
+        val url = a.movieUrl(t.id, d?.ext ?: t.ext)
+        queueDownloads(
+            listOf(
+                DownloadItem(
+                    key = t.key, titleKey = t.key, title = t.display,
+                    subtitle = listOfNotNull(d?.year ?: t.shownYear, d?.genre).joinToString(" · ").ifBlank { null },
+                    poster = d?.backdrop ?: t.backdrop ?: t.poster, url = url,
+                    fileName = Downloads.fileNameFor(t.key, url), season = 0, episode = 0,
+                    added = System.currentTimeMillis(),
+                )
+            )
+        )
+    }
+
+    fun downloadEpisodes(s: Title, eps: List<Episode>, d: Details?) {
+        val a = api ?: return
+        val now = System.currentTimeMillis()
+        queueDownloads(
+            eps.sortedWith(compareBy({ it.season }, { it.num })).mapIndexed { i, ep ->
+                val url = a.episodeUrl(ep.id, ep.ext)
+                DownloadItem(
+                    key = ep.key, titleKey = s.key, title = s.display,
+                    subtitle = "S${ep.season}:E${ep.num} · ${ep.cleanTitle}",
+                    poster = ep.image ?: d?.backdrop ?: s.backdrop ?: s.poster, url = url,
+                    fileName = Downloads.fileNameFor(ep.key, url), season = ep.season, episode = ep.num,
+                    added = now + i,
+                )
+            }
+        )
+    }
+
+    fun removeDownload(key: String) {
+        viewModelScope.launch {
+            withContext(Dispatchers.IO) { downloads.remove(key) }
+            refreshDownloads()
+        }
+    }
+
+    /** Removes every download for a movie or series. */
+    fun removeDownloadsFor(titleKey: String) {
+        val keys = downloadMap.values.filter { it.titleKey == titleKey }.map { it.key }
+        viewModelScope.launch {
+            withContext(Dispatchers.IO) { keys.forEach { downloads.remove(it) } }
+            refreshDownloads()
+        }
+    }
+
+    fun retryDownload(key: String) {
+        viewModelScope.launch {
+            withContext(Dispatchers.IO) { downloads.retry(key) }
+            refreshDownloads()
+        }
+    }
+
+    fun setMobileDownloads(on: Boolean) {
+        downloads.allowMobileData = on
+        allowMobileDownloads = on
+    }
+
+    /** Status text for a whole season's download button, e.g. "⬇  Download Season 2" or "3 of 8 downloaded". */
+    fun seasonDownloadLabel(eps: List<Episode>, season: Int): String {
+        val name = if (season == 0) "Specials" else "Season $season"
+        val states = eps.map { downloadMap[it.key]?.state }
+        return when {
+            eps.isEmpty() -> "⬇  Download $name"
+            states.all { it == DlState.DONE } -> "✓  $name downloaded"
+            states.any { it == DlState.QUEUED || it == DlState.RUNNING } ->
+                "⬇  $name: ${states.count { it == DlState.DONE }} of ${eps.size}"
+            states.any { it == DlState.DONE } -> "⬇  Download rest of $name"
+            else -> "⬇  Download $name"
+        }
+    }
+
+    fun playDownload(ctx: Context, item: DownloadItem) {
+        ctx.startActivity(
+            PlayerActivity.vod(
+                ctx, item.url, item.title, item.subtitle, item.poster, item.key, item.titleKey,
+                progress[item.key]?.first ?: 0L,
+            )
+        )
     }
 
     fun chooseLiveFormat(format: String) {
