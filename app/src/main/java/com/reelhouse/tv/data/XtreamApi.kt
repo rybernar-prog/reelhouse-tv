@@ -95,6 +95,7 @@ class XtreamApi(val account: Account) {
             ext = o.str("container_extension") ?: "mp4",
             year = o.str("year") ?: o.str("releaseDate")?.take(4),
             plot = o.str("plot"),
+            tmdbId = (o.str("tmdb") ?: o.str("tmdb_id"))?.toIntOrNull(),
         )
     }
 
@@ -113,6 +114,7 @@ class XtreamApi(val account: Account) {
             ext = "",
             year = (o.str("releaseDate") ?: o.str("release_date") ?: o.str("year"))?.take(4),
             plot = o.str("plot"),
+            tmdbId = (o.str("tmdb") ?: o.str("tmdb_id"))?.toIntOrNull(),
         )
     }
 

@@ -35,6 +35,7 @@ import com.reelhouse.tv.AppViewModel
 import com.reelhouse.tv.Tab
 import android.text.format.DateUtils
 import com.reelhouse.tv.data.SyncManager
+import com.reelhouse.tv.data.Tmdb
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
@@ -154,6 +155,8 @@ fun SettingsScreen(vm: AppViewModel) {
             )
         }
         Spacer(Modifier.height(22.dp))
+        BrowseSettings(vm)
+        Spacer(Modifier.height(22.dp))
         LocationSection(vm)
         Spacer(Modifier.height(22.dp))
         SyncSettings(vm)
@@ -182,6 +185,31 @@ fun fieldColors() = OutlinedTextFieldDefaults.colors(
     focusedContainerColor = Palette.Surface,
     unfocusedContainerColor = Palette.Surface,
 )
+
+@Composable
+private fun BrowseSettings(vm: AppViewModel) {
+    Text("MOVIES & SERIES ROWS", color = Palette.Accent, fontSize = 12.sp, fontWeight = FontWeight.Bold)
+    if (!Tmdb.configured) {
+        Text(
+            "Rows follow your provider's categories. Add a TMDB key (see TMDB.md) for genre rows and better posters.",
+            color = Palette.Muted,
+            fontSize = 13.sp,
+        )
+        return
+    }
+    Spacer(Modifier.height(6.dp))
+    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+        Chip("By genre", selected = vm.browseByGenre, onClick = { vm.chooseBrowseByGenre(true) })
+        Chip("By provider category", selected = !vm.browseByGenre, onClick = { vm.chooseBrowseByGenre(false) })
+    }
+    Spacer(Modifier.height(6.dp))
+    vm.tmdbStatus?.let { Text(it, color = Palette.Text, fontSize = 13.sp) }
+    Text(
+        "Genres, posters and ratings from TMDB. This product uses the TMDB API but is not endorsed or certified by TMDB.",
+        color = Palette.Muted,
+        fontSize = 12.sp,
+    )
+}
 
 @Composable
 private fun SyncSettings(vm: AppViewModel) {

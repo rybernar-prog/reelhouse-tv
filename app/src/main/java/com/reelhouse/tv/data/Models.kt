@@ -16,6 +16,9 @@ data class Title(
     val ext: String,
     val year: String?,
     val plot: String?,
+    val tmdbId: Int? = null,
+    /** Genre names from TMDB; empty until matched. */
+    val genres: List<String> = emptyList(),
 ) {
     val key: String get() = (if (kind == Kind.MOVIE) "M:" else "S:") + id
     val display: String by lazy { cleanName(name) }

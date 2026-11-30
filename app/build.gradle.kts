@@ -23,6 +23,7 @@ android {
         versionName = "1.0.$buildNumber"
         buildConfigField("String", "FIREBASE_PROJECT_ID", "\"${syncSetting("FIREBASE_PROJECT_ID")}\"")
         buildConfigField("String", "FIREBASE_API_KEY", "\"${syncSetting("FIREBASE_API_KEY")}\"")
+        buildConfigField("String", "TMDB_API_KEY", "\"${syncSetting("TMDB_API_KEY")}\"")
     }
 
     signingConfigs {

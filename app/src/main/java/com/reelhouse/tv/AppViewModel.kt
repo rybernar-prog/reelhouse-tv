@@ -25,6 +25,7 @@ import com.reelhouse.tv.data.Kind
 import com.reelhouse.tv.data.Prefs
 import com.reelhouse.tv.data.SyncManager
 import com.reelhouse.tv.data.Title
+import com.reelhouse.tv.data.Tmdb
 import com.reelhouse.tv.data.XtreamApi
 import com.reelhouse.tv.data.str
 import kotlinx.coroutines.CancellationException
@@ -64,7 +65,7 @@ data class Shelf(
 const val RECENT = "__recent"
 const val ALL = "__all"
 
-private class Library(
+private data class Library(
     val auth: JSONObject,
     val movieCats: List<Category>,
     val seriesCats: List<Category>,
@@ -174,6 +175,17 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         private set
     private var syncJob: Job? = null
 
+    // ---------- TMDB (genres, posters) ----------
+    private val tmdb by lazy { Tmdb(app.filesDir) }
+    /** The library as the provider sent it; TMDB data is layered on top of this. */
+    private var baseLib: Library? = null
+    private var tmdbJob: Job? = null
+    var browseByGenre by mutableStateOf(prefs.browseByGenre)
+        private set
+    /** e.g. "Matched 8,123 of 9,400 titles", or null when TMDB isn't set up. */
+    var tmdbStatus by mutableStateOf<String?>(null)
+        private set
+
     private val detailCache = HashMap<String, Details>()
     private var heroJob: Job? = null
     private var epgJob: Job? = null
@@ -240,11 +252,11 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
                         Library(auth.await(), mc.await(), sc.await(), lc.await(), m.await(), s.await(), l.await())
                     }
                 }
-                withContext(Dispatchers.Default) { index(lib) }
+                baseLib = lib
+                withContext(Dispatchers.Default) { index(enriched(lib)) }
                 applyAuth(a.account, lib.auth)
-                movies = lib.movies
-                series = lib.series
                 liveCats = lib.liveCats
+                startTmdb()
                 if (lib.movies.isEmpty() && lib.series.isEmpty() && lib.channels.isEmpty()) {
                     phase = Phase.Error("Signed in, but the server returned no movies, series or channels.")
                 } else {
@@ -265,12 +277,79 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         recentSeries = lib.series.sortedByDescending { it.added }.take(40)
         ratedMovies = lib.movies.filter { it.rating in 7.0..10.0 }.sortedByDescending { it.added }.take(40)
         ratedSeries = lib.series.filter { it.rating in 7.0..10.0 }.sortedByDescending { it.added }.take(40)
-        movieRows = listOf(Shelf("Recently Added", recentMovies)) + catRows(lib.movieCats, moviesByCat)
-        seriesRows = listOf(Shelf("Recently Updated", recentSeries)) + catRows(lib.seriesCats, seriesByCat)
+        val byGenre = browseByGenre && Tmdb.configured
+        movieRows = listOf(Shelf("Recently Added", recentMovies)) +
+            if (byGenre) genreRows(lib.movies) else catRows(lib.movieCats, moviesByCat)
+        seriesRows = listOf(Shelf("Recently Updated", recentSeries)) +
+            if (byGenre) genreRows(lib.series) else catRows(lib.seriesCats, seriesByCat)
+        movies = lib.movies
+        series = lib.series
         titleIndex = (lib.movies + lib.series).associateBy { it.key }
         allChannels = lib.channels
         channelIndex = lib.channels.associateBy { it.id }
         channelsByCat = lib.channels.groupBy { it.categoryId }
+    }
+
+    /** One row per TMDB genre, biggest first, newest titles first; unmatched titles go in "Other". */
+    private fun genreRows(titles: List<Title>): List<Shelf> {
+        val byGenre = HashMap<String, MutableList<Title>>()
+        val other = ArrayList<Title>()
+        for (t in titles.sortedByDescending { it.added }) {
+            if (t.genres.isEmpty()) other += t else t.genres.forEach { byGenre.getOrPut(it) { ArrayList() } += t }
+        }
+        val rows = byGenre.entries.sortedByDescending { it.value.size }.map { Shelf(it.key, it.value) }
+        return if (other.isEmpty()) rows else rows + Shelf("Other", other)
+    }
+
+    private fun enriched(lib: Library): Library =
+        if (!Tmdb.configured) lib
+        else lib.copy(movies = lib.movies.map { tmdb.enrich(it) }, series = lib.series.map { tmdb.enrich(it) })
+
+    /** Looks up titles not yet on file at TMDB in the background, refreshing rows as results come in. */
+    private fun startTmdb() {
+        if (!Tmdb.configured) return
+        tmdbJob?.cancel()
+        tmdbJob = viewModelScope.launch {
+            val lib = baseLib ?: return@launch
+            val favs = favorites
+            val cont = continueList.map { it.titleKey }.toSet()
+            // What's on screen first: My List and Continue Watching, then newest additions.
+            val order = (lib.movies + lib.series).sortedWith(
+                compareByDescending<Title> { it.key in favs || it.key in cont }.thenByDescending { it.added }
+            )
+            updateTmdbStatus(lib)
+            runCatching {
+                tmdb.update(order) {
+                    val e = withContext(Dispatchers.Default) { enriched(lib) }
+                    withContext(Dispatchers.Main) {
+                        if (baseLib === lib) {
+                            withContext(Dispatchers.Default) { index(e) }
+                            refreshTitleState()
+                            updateTmdbStatus(lib)
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    private suspend fun updateTmdbStatus(lib: Library) {
+        val all = lib.movies + lib.series
+        val n = withContext(Dispatchers.Default) { tmdb.matchedCount(all) }
+        tmdbStatus = String.format(java.util.Locale.US, "Matched %,d of %,d titles", n, all.size)
+    }
+
+    /** Re-points open screens at the enriched copies of their titles. */
+    private fun refreshTitleState() {
+        heroTitle = heroTitle?.let { titleIndex[it.key] ?: it }
+        detailsFor = detailsFor?.let { titleIndex[it.key] ?: it }
+    }
+
+    fun chooseBrowseByGenre(on: Boolean) {
+        prefs.browseByGenre = on
+        browseByGenre = on
+        val lib = baseLib ?: return
+        viewModelScope.launch { withContext(Dispatchers.Default) { index(enriched(lib)) } }
     }
 
     private fun catRows(cats: List<Category>, byCat: Map<String, List<Title>>): List<Shelf> {
@@ -297,6 +376,8 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
     }
 
     fun logout() {
+        tmdbJob?.cancel()
+        baseLib = null
         prefs.account = null
         api = null
         movies = emptyList(); series = emptyList(); liveCats = emptyList()
@@ -422,7 +503,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         ctx.startActivity(
             PlayerActivity.vod(
                 ctx, a.movieUrl(t.id, d?.ext ?: t.ext), t.display, sub,
-                d?.backdrop ?: t.backdrop ?: t.poster, t.key, t.key, start,
+                t.backdrop ?: d?.backdrop ?: t.poster, t.key, t.key, start,
             )
         )
     }
@@ -445,7 +526,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
             PlayerActivity.vod(
                 ctx, a.episodeUrl(ep.id, ep.ext), s.display,
                 "S${ep.season}:E${ep.num} · ${ep.cleanTitle}",
-                ep.image ?: d?.backdrop ?: s.backdrop ?: s.poster, ep.key, s.key, start,
+                ep.image ?: s.backdrop ?: d?.backdrop ?: s.poster, ep.key, s.key, start,
             )
         )
     }
@@ -657,7 +738,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
                 DownloadItem(
                     key = t.key, titleKey = t.key, title = t.display,
                     subtitle = listOfNotNull(year, d?.genre).joinToString(" · ").ifBlank { null },
-                    poster = d?.backdrop ?: t.backdrop ?: t.poster, url = url,
+                    poster = t.backdrop ?: d?.backdrop ?: t.poster, url = url,
                     fileName = Downloads.fileNameFor("$base [${t.id}]", url), season = 0, episode = 0,
                     added = System.currentTimeMillis(), target = "",
                 )
@@ -675,7 +756,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
                 DownloadItem(
                     key = ep.key, titleKey = s.key, title = s.display,
                     subtitle = "S${ep.season}:E${ep.num} · ${ep.cleanTitle}",
-                    poster = ep.image ?: d?.backdrop ?: s.backdrop ?: s.poster, url = url,
+                    poster = ep.image ?: s.backdrop ?: d?.backdrop ?: s.poster, url = url,
                     fileName = Downloads.fileNameFor("${fileBase(s.display)} $tag [${ep.id}]", url),
                     season = ep.season, episode = ep.num, added = now + i, target = "",
                 )

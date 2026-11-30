@@ -34,6 +34,11 @@ class Prefs(ctx: Context) {
             e.apply()
         }
 
+    /** Movies and Series tabs: rows by TMDB genre (true) or by the provider's categories. */
+    var browseByGenre: Boolean
+        get() = sp.getBoolean("browse_genre", true)
+        set(v) = sp.edit().putBoolean("browse_genre", v).apply()
+
     val liveFormat: String get() = sp.getString("live_fmt", "ts") ?: "ts"
 
     fun setLiveFormat(format: String, userChosen: Boolean) {

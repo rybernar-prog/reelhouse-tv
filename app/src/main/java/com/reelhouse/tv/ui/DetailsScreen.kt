@@ -70,7 +70,7 @@ private fun TvDetails(vm: AppViewModel, t: Title) {
             .fillMaxSize()
             .background(Palette.Bg)
     ) {
-        val img = d?.backdrop ?: t.backdrop ?: d?.poster ?: t.poster
+        val img = t.backdrop ?: d?.backdrop ?: t.poster ?: d?.poster
         if (img != null) {
             AsyncImage(
                 model = img,
@@ -224,7 +224,7 @@ private fun TvDetails(vm: AppViewModel, t: Title) {
                         Column {
                             EpisodeCard(
                                 ep,
-                                fallbackImage = d.backdrop ?: t.backdrop ?: t.poster,
+                                fallbackImage = t.backdrop ?: d.backdrop ?: t.poster,
                                 progress = vm.progress[ep.key]?.let { (p, dur) -> if (dur > 0) p.toFloat() / dur else null },
                                 watched = ep.key in vm.watched,
                                 downloaded = downloadLabel(vm.downloadMap[ep.key]),
@@ -336,7 +336,7 @@ private fun PhoneDetails(vm: AppViewModel, t: Title) {
                 .aspectRatio(16f / 9f)
                 .background(Palette.Surface)
         ) {
-            val img = d?.backdrop ?: t.backdrop ?: d?.poster ?: t.poster
+            val img = t.backdrop ?: d?.backdrop ?: t.poster ?: d?.poster
             if (img != null) {
                 AsyncImage(model = img, contentDescription = null, modifier = Modifier.fillMaxSize(), contentScale = ContentScale.Crop)
             }
@@ -442,7 +442,7 @@ private fun PhoneDetails(vm: AppViewModel, t: Title) {
             eps.forEach { ep ->
                 PhoneEpisodeRow(
                     ep,
-                    fallbackImage = d.backdrop ?: t.backdrop ?: t.poster,
+                    fallbackImage = t.backdrop ?: d.backdrop ?: t.poster,
                     progress = vm.progress[ep.key]?.let { (p, dur) -> if (dur > 0) p.toFloat() / dur else null },
                     watched = ep.key in vm.watched,
                     onClick = { vm.playEpisode(ctx, t, ep, d, resume = true) },
