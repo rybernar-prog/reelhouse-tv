@@ -69,6 +69,11 @@ import com.reelhouse.tv.ui.Palette
 import com.reelhouse.tv.ui.SearchScreen
 import com.reelhouse.tv.ui.SettingsScreen
 import com.reelhouse.tv.ui.DownloadsScreen
+import com.reelhouse.tv.ui.LocalPickFolder
+import android.Manifest
+import android.content.Intent
+import android.os.Build
+import androidx.activity.result.contract.ActivityResultContracts
 import com.reelhouse.tv.data.DlState
 import com.reelhouse.tv.ui.fieldColors
 import androidx.lifecycle.lifecycleScope
@@ -79,12 +84,36 @@ import kotlinx.coroutines.launch
 class MainActivity : ComponentActivity() {
     private val vm: AppViewModel by viewModels()
 
+    /** System folder picker, used to save downloads to a USB drive or SD card folder. */
+    private val pickFolder = registerForActivityResult(ActivityResultContracts.OpenDocumentTree()) { uri ->
+        if (uri != null) vm.chooseDownloadFolder(uri)
+    }
+
+    private val askNotifications = registerForActivityResult(ActivityResultContracts.RequestPermission()) { }
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         val isTv = (getSystemService(UI_MODE_SERVICE) as UiModeManager).currentModeType == Configuration.UI_MODE_TYPE_TELEVISION ||
             packageManager.hasSystemFeature(PackageManager.FEATURE_LEANBACK)
+        // Some TVs don't ship the system folder picker; only offer it where it exists.
+        val canPick = Intent(Intent.ACTION_OPEN_DOCUMENT_TREE).resolveActivity(packageManager) != null
+        val picker: (() -> Unit)? = if (canPick) {
+            { runCatching { pickFolder.launch(null) } }
+        } else null
         setContent {
-            CompositionLocalProvider(LocalIsTv provides isTv) {
+            // Ask once to show download progress notifications (Android 13+), the first time something downloads.
+            LaunchedEffect(vm.hasActiveDownloads) {
+                if (vm.hasActiveDownloads && Build.VERSION.SDK_INT >= 33 &&
+                    checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED
+                ) {
+                    val p = getPreferences(MODE_PRIVATE)
+                    if (!p.getBoolean("asked_notif", false)) {
+                        p.edit().putBoolean("asked_notif", true).apply()
+                        askNotifications.launch(Manifest.permission.POST_NOTIFICATIONS)
+                    }
+                }
+            }
+            CompositionLocalProvider(LocalIsTv provides isTv, LocalPickFolder provides picker) {
             AppTheme {
                 Box(
                     Modifier
@@ -130,6 +159,7 @@ class MainActivity : ComponentActivity() {
                 delay(120_000)
             }
         }
+        vm.resumeDownloads()
         // Keeps download progress current; quick while something is downloading, slow otherwise.
         downloadLoop?.cancel()
         downloadLoop = lifecycleScope.launch {

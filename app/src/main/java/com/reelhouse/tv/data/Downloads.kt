@@ -1,19 +1,23 @@
 package com.reelhouse.tv.data
 
-import android.app.DownloadManager
-import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
 import android.net.Uri
+import android.os.Build
 import android.os.Environment
 import android.os.StatFs
+import android.os.storage.StorageManager
+import android.provider.DocumentsContract
+import androidx.documentfile.provider.DocumentFile
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.File
+import java.io.FileOutputStream
+import java.io.OutputStream
 
 enum class DlState { QUEUED, RUNNING, DONE, FAILED }
 
-/** A movie or episode saved (or being saved) to the device for watching without the server. */
+/** A movie or episode saved (or being saved) for watching without the server. */
 data class DownloadItem(
     val key: String,
     val titleKey: String,
@@ -26,162 +30,228 @@ data class DownloadItem(
     val season: Int,
     val episode: Int,
     val added: Long,
+    /** Where this item is saved ("file:/storage/…" or "tree:content://…"), fixed when it was queued. */
+    val target: String,
     val state: DlState = DlState.QUEUED,
-    val dmId: Long = -1,
     val bytes: Long = 0,
     val total: Long = 0,
     val error: String? = null,
-    /** True while the system is holding the download, e.g. waiting for Wi-Fi or for the network to return. */
+    /** Why a running download is held up, e.g. waiting for Wi-Fi or for the drive. */
     val waiting: String? = null,
 ) {
     val fraction: Float get() = if (total > 0) (bytes.toFloat() / total).coerceIn(0f, 1f) else 0f
 }
 
+/** A place downloads can go: a drive the app found, or a folder the person picked. */
+data class DownloadLocation(
+    val id: String,
+    val label: String,
+    val detail: String,
+    val removable: Boolean,
+    val freeBytes: Long,
+)
+
+/** Reads and writes files in one download location. */
+interface DownloadStore {
+    val available: Boolean
+    fun length(name: String): Long
+    /** Opens [name] for writing, appending if [append], otherwise from empty. */
+    fun open(name: String, append: Boolean): OutputStream
+    fun delete(name: String)
+    fun playUri(name: String): Uri?
+    fun freeBytes(): Long
+}
+
+private class FileStore(private val dir: File) : DownloadStore {
+    override val available: Boolean
+        get() = runCatching {
+            Environment.getExternalStorageState(dir) == Environment.MEDIA_MOUNTED && (dir.isDirectory || dir.mkdirs())
+        }.getOrDefault(false)
+
+    override fun length(name: String) = File(dir, name).length()
+    override fun open(name: String, append: Boolean): OutputStream = FileOutputStream(File(dir, name), append)
+    override fun delete(name: String) { File(dir, name).delete() }
+    override fun playUri(name: String): Uri? = File(dir, name).takeIf { it.isFile && it.length() > 0 }?.let { Uri.fromFile(it) }
+    override fun freeBytes() = runCatching { StatFs(dir.path).availableBytes }.getOrDefault(-1L)
+}
+
+/** A folder the person picked with the system folder picker (works with USB drives and SD cards). */
+private class TreeStore(private val ctx: Context, private val tree: Uri) : DownloadStore {
+    private val cr = ctx.contentResolver
+
+    private fun folder(): DocumentFile? {
+        val root = DocumentFile.fromTreeUri(ctx, tree) ?: return null
+        if (!root.canWrite()) return null
+        return root.findFile(FOLDER)?.takeIf { it.isDirectory } ?: root.createDirectory(FOLDER)
+    }
+
+    private fun find(name: String): DocumentFile? = folder()?.findFile(name)
+
+    override val available: Boolean get() = runCatching { folder() != null }.getOrDefault(false)
+
+    override fun length(name: String) = find(name)?.length() ?: 0L
+
+    override fun open(name: String, append: Boolean): OutputStream {
+        val f = find(name) ?: folder()?.createFile("application/octet-stream", name)
+            ?: throw java.io.IOException("Can't write to the download folder. Is the drive connected?")
+        return cr.openOutputStream(f.uri, if (append) "wa" else "wt")
+            ?: throw java.io.IOException("Can't write to the download folder.")
+    }
+
+    override fun delete(name: String) { runCatching { find(name)?.delete() } }
+
+    override fun playUri(name: String): Uri? = find(name)?.takeIf { it.length() > 0 }?.uri
+
+    override fun freeBytes(): Long = runCatching {
+        val rootId = DocumentsContract.getTreeDocumentId(tree).substringBefore(':')
+        cr.query(
+            DocumentsContract.buildRootsUri(tree.authority),
+            arrayOf(DocumentsContract.Root.COLUMN_ROOT_ID, DocumentsContract.Root.COLUMN_AVAILABLE_BYTES),
+            null, null, null,
+        )?.use { c ->
+            while (c.moveToNext()) if (c.getString(0) == rootId) return@runCatching c.getLong(1)
+            -1L
+        } ?: -1L
+    }.getOrDefault(-1L)
+
+    companion object {
+        const val FOLDER = "Reelhouse"
+    }
+}
+
 /**
- * Saves movies and episodes with Android's DownloadManager, one at a time so a download never
- * takes more than one of the provider's connections. Files live in the app's own storage and are
- * removed if the app is uninstalled.
+ * The download queue and where downloads are saved. Nothing downloads until the person has chosen
+ * a location. [DownloadService] does the downloading, one item at a time, so it never uses more
+ * than one of the provider's connections.
  */
 class Downloads(ctx: Context) {
     private val app = ctx.applicationContext
     private val sp = app.getSharedPreferences("downloads", Context.MODE_PRIVATE)
-    private val dm = app.getSystemService(Context.DOWNLOAD_SERVICE) as DownloadManager
 
     var allowMobileData: Boolean
         get() = sp.getBoolean("mobile_data", false)
         set(v) = sp.edit().putBoolean("mobile_data", v).apply()
 
+    /** The chosen location for new downloads, or null if the person hasn't picked one yet. */
+    val target: String? get() = sp.getString("target", null)
+
+    fun setTarget(id: String) {
+        sp.edit().putString("target", id).apply()
+    }
+
+    /** Takes lasting access to a folder from the system picker and makes it the download location. */
+    fun setTreeTarget(uri: Uri) {
+        runCatching {
+            app.contentResolver.takePersistableUriPermission(
+                uri, Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_GRANT_WRITE_URI_PERMISSION,
+            )
+        }
+        setTarget("tree:$uri")
+    }
+
+    fun store(target: String): DownloadStore = when {
+        target.startsWith("tree:") -> TreeStore(app, Uri.parse(target.removePrefix("tree:")))
+        else -> FileStore(File(target.removePrefix("file:")))
+    }
+
+    /** Drives this device can save to directly, removable ones first, plus the picked folder if any. */
+    fun locations(): List<DownloadLocation> {
+        val sm = app.getSystemService(Context.STORAGE_SERVICE) as StorageManager
+        val drives = app.getExternalFilesDirs(Environment.DIRECTORY_MOVIES).filterNotNull().mapNotNull { dir ->
+            if (runCatching { Environment.getExternalStorageState(dir) }.getOrNull() != Environment.MEDIA_MOUNTED) return@mapNotNull null
+            val vol = if (Build.VERSION.SDK_INT >= 24) runCatching { sm.getStorageVolume(dir) }.getOrNull() else null
+            val removable = vol?.isRemovable ?: runCatching { Environment.isExternalStorageRemovable(dir) }.getOrDefault(false)
+            val name = vol?.getDescription(app) ?: if (removable) "External drive" else "Internal storage"
+            DownloadLocation(
+                id = "file:${dir.absolutePath}",
+                label = name,
+                detail = if (removable) "Removable drive · files are deleted if you uninstall Reelhouse"
+                else "This device's built-in storage",
+                removable = removable,
+                freeBytes = runCatching { StatFs(dir.path).availableBytes }.getOrDefault(-1L),
+            )
+        }.sortedByDescending { it.removable }
+        val picked = target?.takeIf { it.startsWith("tree:") }?.let { t ->
+            DownloadLocation(t, treeLabel(Uri.parse(t.removePrefix("tree:"))), "Folder you picked", true, store(t).freeBytes())
+        }
+        return listOfNotNull(picked) + drives
+    }
+
+    fun label(target: String?): String? {
+        target ?: return null
+        if (target.startsWith("tree:")) return treeLabel(Uri.parse(target.removePrefix("tree:")))
+        return locations().firstOrNull { it.id == target }?.label ?: "Saved location (not connected)"
+    }
+
+    private fun treeLabel(uri: Uri): String {
+        val folder = runCatching { DocumentFile.fromTreeUri(app, uri)?.name }.getOrNull()
+        val root = runCatching {
+            val rootId = DocumentsContract.getTreeDocumentId(uri).substringBefore(':')
+            app.contentResolver.query(
+                DocumentsContract.buildRootsUri(uri.authority),
+                arrayOf(DocumentsContract.Root.COLUMN_ROOT_ID, DocumentsContract.Root.COLUMN_TITLE),
+                null, null, null,
+            )?.use { c ->
+                var t: String? = null
+                while (c.moveToNext()) if (c.getString(0) == rootId) t = c.getString(1)
+                t
+            }
+        }.getOrNull()
+        return listOfNotNull(root, folder?.takeIf { it != root }).joinToString(" › ").ifBlank { "Picked folder" } +
+            " › ${TreeStore.FOLDER}"
+    }
+
+    // ---------- queue ----------
+
     fun all(): List<DownloadItem> = synchronized(LOCK) { load() }
 
     fun get(key: String): DownloadItem? = all().firstOrNull { it.key == key }
 
-    /** The saved file for [key], if it finished downloading and is still on the device. */
-    fun localFile(key: String): File? {
-        val d = get(key) ?: return null
-        if (d.state != DlState.DONE) return null
-        return file(d.fileName).takeIf { it.isFile && it.length() > 0 }
+    /** Where to play [key] from, if it finished downloading and its drive is connected. */
+    fun playUri(key: String): Uri? {
+        val d = get(key)?.takeIf { it.state == DlState.DONE } ?: return null
+        return runCatching { store(d.target).playUri(d.fileName) }.getOrNull()
     }
 
-    /** Adds to the queue. Already-saved or queued items are left alone; failed ones are retried. */
+    /** Adds to the queue at the chosen location. Saved or queued items are left alone; failed ones are retried. */
     fun enqueue(items: List<DownloadItem>) = synchronized(LOCK) {
+        val t = target ?: return@synchronized
         val list = load().toMutableList()
         for (item in items) {
             val i = list.indexOfFirst { it.key == item.key }
-            if (i >= 0) {
-                if (list[i].state == DlState.FAILED) list[i] = item.copy(added = list[i].added)
-            } else {
-                list += item
-            }
+            if (i < 0) list += item.copy(target = t)
+            else if (list[i].state == DlState.FAILED) list[i] = list[i].copy(state = DlState.QUEUED, error = null)
         }
         save(list)
-        pumpLocked()
     }
 
-    fun retry(key: String) = synchronized(LOCK) {
-        save(load().map { if (it.key == key && it.state == DlState.FAILED) it.copy(state = DlState.QUEUED, error = null, dmId = -1) else it })
-        pumpLocked()
+    fun retry(key: String) = update(key) { if (it.state == DlState.FAILED) it.copy(state = DlState.QUEUED, error = null) else it }
+
+    /** Cancels a download or deletes a saved file. A running download notices and stops. */
+    fun remove(key: String) {
+        val d = synchronized(LOCK) {
+            val list = load()
+            list.firstOrNull { it.key == key }?.also { save(list.filter { it.key != key }) }
+        } ?: return
+        runCatching { store(d.target).delete(d.fileName) }
     }
 
-    /** Cancels a download or deletes a saved file. */
-    fun remove(key: String) = synchronized(LOCK) {
+    /** Next item to work on: an interrupted one first, then the oldest queued. */
+    fun next(): DownloadItem? = all().let { l ->
+        l.firstOrNull { it.state == DlState.RUNNING } ?: l.filter { it.state == DlState.QUEUED }.minByOrNull { it.added }
+    }
+
+    fun hasPending(): Boolean = all().any { it.state == DlState.QUEUED || it.state == DlState.RUNNING }
+
+    /** Applies [f] to [key]'s record. Returns false if the record is gone (cancelled). */
+    fun update(key: String, f: (DownloadItem) -> DownloadItem): Boolean = synchronized(LOCK) {
         val list = load()
-        val d = list.firstOrNull { it.key == key } ?: return@synchronized
-        if (d.dmId >= 0) runCatching { dm.remove(d.dmId) }
-        file(d.fileName).delete()
-        save(list.filter { it.key != key })
-        pumpLocked()
+        if (list.none { it.key == key }) return@synchronized false
+        save(list.map { if (it.key == key) f(it) else it })
+        true
     }
 
-    /** Brings records up to date with DownloadManager, then starts the next queued item if nothing is running. */
-    fun refresh(): List<DownloadItem> = synchronized(LOCK) {
-        pumpLocked()
-        load()
-    }
-
-    fun usedBytes(): Long = all().filter { it.state == DlState.DONE }.sumOf { file(it.fileName).length() }
-
-    fun freeBytes(): Long = runCatching { StatFs(dir().path).availableBytes }.getOrDefault(0L)
-
-    // ---------- internals ----------
-
-    private fun pumpLocked() {
-        var list = load().map {
-            when {
-                it.state == DlState.RUNNING -> reconcile(it)
-                it.state == DlState.DONE && !file(it.fileName).isFile ->
-                    it.copy(state = DlState.FAILED, dmId = -1, error = "The saved file was deleted.")
-                else -> it
-            }
-        }
-        if (list.none { it.state == DlState.RUNNING }) {
-            val next = list.filter { it.state == DlState.QUEUED }.minByOrNull { it.added }
-            if (next != null) list = list.map { if (it.key == next.key) start(it) else it }
-        }
-        save(list)
-    }
-
-    private fun start(d: DownloadItem): DownloadItem {
-        return try {
-            file(d.fileName).delete()
-            val req = DownloadManager.Request(Uri.parse(d.url))
-                .addRequestHeader("User-Agent", USER_AGENT)
-                .setTitle(listOfNotNull(d.title, d.subtitle).joinToString(" · "))
-                .setDescription("Reelhouse download")
-                .setNotificationVisibility(DownloadManager.Request.VISIBILITY_VISIBLE_NOTIFY_COMPLETED)
-                .setDestinationUri(Uri.fromFile(file(d.fileName)))
-                .setAllowedOverMetered(allowMobileData)
-                .setAllowedOverRoaming(false)
-            d.copy(state = DlState.RUNNING, dmId = dm.enqueue(req), bytes = 0, total = 0, error = null, waiting = null)
-        } catch (e: Exception) {
-            d.copy(state = DlState.FAILED, error = "Couldn't start the download (${e.message ?: e.javaClass.simpleName})")
-        }
-    }
-
-    private fun reconcile(d: DownloadItem): DownloadItem {
-        val c = runCatching { dm.query(DownloadManager.Query().setFilterById(d.dmId)) }.getOrNull()
-            ?: return d.copy(state = DlState.FAILED, error = "The download was cancelled.", dmId = -1)
-        c.use {
-            if (!it.moveToFirst()) return d.copy(state = DlState.FAILED, error = "The download was cancelled.", dmId = -1)
-            val status = it.getInt(it.getColumnIndexOrThrow(DownloadManager.COLUMN_STATUS))
-            val reason = it.getInt(it.getColumnIndexOrThrow(DownloadManager.COLUMN_REASON))
-            val bytes = it.getLong(it.getColumnIndexOrThrow(DownloadManager.COLUMN_BYTES_DOWNLOADED_SO_FAR))
-            val total = it.getLong(it.getColumnIndexOrThrow(DownloadManager.COLUMN_TOTAL_SIZE_BYTES))
-            return when (status) {
-                DownloadManager.STATUS_SUCCESSFUL -> d.copy(state = DlState.DONE, bytes = bytes, total = maxOf(total, bytes), waiting = null)
-                DownloadManager.STATUS_FAILED -> {
-                    runCatching { dm.remove(d.dmId) }
-                    file(d.fileName).delete()
-                    d.copy(state = DlState.FAILED, dmId = -1, error = failure(reason), waiting = null)
-                }
-                DownloadManager.STATUS_PAUSED -> d.copy(bytes = bytes, total = total, waiting = paused(reason))
-                else -> d.copy(bytes = bytes, total = total, waiting = if (status == DownloadManager.STATUS_PENDING) "Starting…" else null)
-            }
-        }
-    }
-
-    private fun paused(reason: Int) = when (reason) {
-        DownloadManager.PAUSED_QUEUED_FOR_WIFI -> "Waiting for Wi-Fi"
-        DownloadManager.PAUSED_WAITING_FOR_NETWORK -> "Waiting for a connection"
-        DownloadManager.PAUSED_WAITING_TO_RETRY -> "Connection dropped, retrying"
-        else -> "Paused"
-    }
-
-    private fun failure(reason: Int) = when (reason) {
-        DownloadManager.ERROR_INSUFFICIENT_SPACE -> "Not enough storage on this device."
-        DownloadManager.ERROR_HTTP_DATA_ERROR, DownloadManager.ERROR_CANNOT_RESUME -> "The connection broke and couldn't resume."
-        DownloadManager.ERROR_TOO_MANY_REDIRECTS -> "The server redirected too many times."
-        DownloadManager.ERROR_UNHANDLED_HTTP_CODE -> "The server refused the download."
-        in 400..599 -> "The server refused the download (HTTP $reason)." +
-            if (reason == 403 || reason == 429 || reason == 458) " Your plan may not allow another connection right now." else ""
-        else -> "The download failed."
-    }
-
-    private fun dir(): File {
-        val base = app.getExternalFilesDir(Environment.DIRECTORY_MOVIES) ?: File(app.filesDir, "movies")
-        return File(base, "reelhouse").apply { mkdirs() }
-    }
-
-    private fun file(name: String) = File(dir(), name)
+    fun usedBytes(): Long = all().filter { it.state == DlState.DONE }.sumOf { it.total }
 
     private fun load(): List<DownloadItem> {
         val a = runCatching { JSONArray(sp.getString("items", "[]") ?: "[]") }.getOrDefault(JSONArray())
@@ -198,14 +268,14 @@ class Downloads(ctx: Context) {
                 season = o.optInt("season"),
                 episode = o.optInt("episode"),
                 added = o.optLong("added"),
+                target = o.optString("target"),
                 state = runCatching { DlState.valueOf(o.optString("state")) }.getOrDefault(DlState.FAILED),
-                dmId = o.optLong("dmId", -1),
                 bytes = o.optLong("bytes"),
                 total = o.optLong("total"),
                 error = o.optString("error").ifEmpty { null },
                 waiting = o.optString("waiting").ifEmpty { null },
             )
-        }
+        }.filter { it.target.isNotEmpty() }
     }
 
     private fun save(list: List<DownloadItem>) {
@@ -216,37 +286,22 @@ class Downloads(ctx: Context) {
                     .put("key", d.key).put("titleKey", d.titleKey).put("title", d.title)
                     .put("subtitle", d.subtitle ?: "").put("poster", d.poster ?: "").put("url", d.url)
                     .put("file", d.fileName).put("season", d.season).put("episode", d.episode)
-                    .put("added", d.added).put("state", d.state.name).put("dmId", d.dmId)
+                    .put("added", d.added).put("target", d.target).put("state", d.state.name)
                     .put("bytes", d.bytes).put("total", d.total).put("error", d.error ?: "")
                     .put("waiting", d.waiting ?: "")
             )
         }
-        sp.edit().putString("items", a.toString()).commit()
+        sp.edit().putString("items", a.toString()).apply()
     }
 
     companion object {
         private val LOCK = Any()
 
-        /** A file name for [key] keeping the stream's extension, e.g. "E_4567.mkv". */
-        fun fileNameFor(key: String, url: String): String {
+        /** "[base].[ext]" using the stream's extension, e.g. "Dune (2021) [123].mkv". */
+        fun fileNameFor(base: String, url: String): String {
             val ext = url.substringAfterLast('/').substringAfterLast('.', "").substringBefore('?')
                 .lowercase().takeIf { it.length in 2..4 && it.all(Char::isLetterOrDigit) } ?: "mp4"
-            return key.replace(Regex("[^A-Za-z0-9]"), "_") + "." + ext
+            return "$base.$ext"
         }
-    }
-}
-
-/** Starts the next queued download when one finishes, even if the app isn't open. */
-class DownloadReceiver : BroadcastReceiver() {
-    override fun onReceive(context: Context, intent: Intent) {
-        if (intent.action != DownloadManager.ACTION_DOWNLOAD_COMPLETE) return
-        val pending = goAsync()
-        Thread {
-            try {
-                Downloads(context).refresh()
-            } finally {
-                pending.finish()
-            }
-        }.start()
     }
 }

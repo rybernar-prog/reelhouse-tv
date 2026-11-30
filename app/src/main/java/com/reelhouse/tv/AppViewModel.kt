@@ -17,6 +17,8 @@ import com.reelhouse.tv.data.Details
 import com.reelhouse.tv.data.DlState
 import com.reelhouse.tv.data.DownloadItem
 import com.reelhouse.tv.data.Downloads
+import com.reelhouse.tv.data.DownloadLocation
+import com.reelhouse.tv.data.DownloadService
 import com.reelhouse.tv.data.EpgEntry
 import com.reelhouse.tv.data.Episode
 import com.reelhouse.tv.data.Kind
@@ -148,6 +150,16 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         private set
     var allowMobileDownloads by mutableStateOf(downloads.allowMobileData)
         private set
+    /** Where new downloads go ("file:…" or "tree:…"); null until the person chooses. */
+    var downloadTarget by mutableStateOf(downloads.target)
+        private set
+    var downloadTargetLabel by mutableStateOf<String?>(null)
+        private set
+    var downloadLocations by mutableStateOf(emptyList<DownloadLocation>())
+        private set
+    var choosingLocation by mutableStateOf(false)
+    var downloadNotice by mutableStateOf<String?>(null)
+    private var pendingDownloads: List<DownloadItem> = emptyList()
     /** Shows the Downloads list when the library can't load (e.g. the server is down). */
     var offlineDownloads by mutableStateOf(false)
 
@@ -560,33 +572,94 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
 
     fun refreshDownloads() {
         viewModelScope.launch {
-            val (list, free, used) = withContext(Dispatchers.IO) {
-                Triple(downloads.refresh(), downloads.freeBytes(), downloads.usedBytes())
+            val r = withContext(Dispatchers.IO) {
+                val target = downloads.target
+                DlSnapshot(
+                    downloads.all(), downloads.usedBytes(), target, downloads.label(target),
+                    target?.let { runCatching { downloads.store(it).freeBytes() }.getOrDefault(-1L) } ?: -1L,
+                )
             }
-            downloadMap = list.associateBy { it.key }
-            downloadFree = free
-            downloadUsed = used
+            downloadMap = r.items.associateBy { it.key }
+            downloadUsed = r.used
+            downloadTarget = r.target
+            downloadTargetLabel = r.label
+            downloadFree = r.free
         }
     }
 
+    private class DlSnapshot(val items: List<DownloadItem>, val used: Long, val target: String?, val label: String?, val free: Long)
+
+    fun loadDownloadLocations() {
+        viewModelScope.launch {
+            downloadLocations = withContext(Dispatchers.IO) { downloads.locations() }
+        }
+    }
+
+    /** Opens the Downloads tab with the location list showing. */
+    fun openLocationChooser() {
+        closeDetails()
+        tab = Tab.DOWNLOADS
+        choosingLocation = true
+        loadDownloadLocations()
+    }
+
+    fun chooseDownloadLocation(id: String) {
+        downloads.setTarget(id)
+        afterLocationChosen()
+    }
+
+    fun chooseDownloadFolder(uri: Uri) {
+        viewModelScope.launch {
+            withContext(Dispatchers.IO) { downloads.setTreeTarget(uri) }
+            afterLocationChosen()
+        }
+    }
+
+    private fun afterLocationChosen() {
+        choosingLocation = false
+        downloadTarget = downloads.target
+        val pending = pendingDownloads
+        pendingDownloads = emptyList()
+        if (pending.isNotEmpty()) queueDownloads(pending) else refreshDownloads()
+    }
+
     private fun queueDownloads(items: List<DownloadItem>) {
+        if (downloads.target == null) {
+            // Nothing is saved until the person says where: ask first, then queue these.
+            pendingDownloads = items
+            downloadNotice = "Choose where to save downloads first."
+            openLocationChooser()
+            return
+        }
+        downloadNotice = null
         viewModelScope.launch {
             withContext(Dispatchers.IO) { downloads.enqueue(items) }
+            DownloadService.kick(getApplication())
             refreshDownloads()
         }
     }
 
+    /** Called when the app comes to the foreground: picks up downloads left unfinished. */
+    fun resumeDownloads() {
+        viewModelScope.launch(Dispatchers.IO) { DownloadService.kick(getApplication()) }
+    }
+
+    private fun fileBase(name: String): String =
+        name.replace(Regex("""[\\/:*?"<>|\p{Cntrl}]"""), " ").replace(Regex("\\s+"), " ").trim().take(80)
+
     fun downloadMovie(t: Title, d: Details?) {
         val a = api ?: return
         val url = a.movieUrl(t.id, d?.ext ?: t.ext)
+        val year = d?.year ?: t.shownYear
+        val base = fileBase(t.display + if (year != null && !t.display.contains(year)) " ($year)" else "")
         queueDownloads(
             listOf(
                 DownloadItem(
                     key = t.key, titleKey = t.key, title = t.display,
-                    subtitle = listOfNotNull(d?.year ?: t.shownYear, d?.genre).joinToString(" · ").ifBlank { null },
+                    subtitle = listOfNotNull(year, d?.genre).joinToString(" · ").ifBlank { null },
                     poster = d?.backdrop ?: t.backdrop ?: t.poster, url = url,
-                    fileName = Downloads.fileNameFor(t.key, url), season = 0, episode = 0,
-                    added = System.currentTimeMillis(),
+                    fileName = Downloads.fileNameFor("$base [${t.id}]", url), season = 0, episode = 0,
+                    added = System.currentTimeMillis(), target = "",
                 )
             )
         )
@@ -598,12 +671,13 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         queueDownloads(
             eps.sortedWith(compareBy({ it.season }, { it.num })).mapIndexed { i, ep ->
                 val url = a.episodeUrl(ep.id, ep.ext)
+                val tag = "S%02dE%02d".format(ep.season, ep.num)
                 DownloadItem(
                     key = ep.key, titleKey = s.key, title = s.display,
                     subtitle = "S${ep.season}:E${ep.num} · ${ep.cleanTitle}",
                     poster = ep.image ?: d?.backdrop ?: s.backdrop ?: s.poster, url = url,
-                    fileName = Downloads.fileNameFor(ep.key, url), season = ep.season, episode = ep.num,
-                    added = now + i,
+                    fileName = Downloads.fileNameFor("${fileBase(s.display)} $tag [${ep.id}]", url),
+                    season = ep.season, episode = ep.num, added = now + i, target = "",
                 )
             }
         )
@@ -616,18 +690,10 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         }
     }
 
-    /** Removes every download for a movie or series. */
-    fun removeDownloadsFor(titleKey: String) {
-        val keys = downloadMap.values.filter { it.titleKey == titleKey }.map { it.key }
-        viewModelScope.launch {
-            withContext(Dispatchers.IO) { keys.forEach { downloads.remove(it) } }
-            refreshDownloads()
-        }
-    }
-
     fun retryDownload(key: String) {
         viewModelScope.launch {
             withContext(Dispatchers.IO) { downloads.retry(key) }
+            DownloadService.kick(getApplication())
             refreshDownloads()
         }
     }

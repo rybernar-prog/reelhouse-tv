@@ -174,8 +174,8 @@ class PlayerActivity : ComponentActivity() {
                 return
             }
             // Play the downloaded copy when there is one; the stream is the fallback if the file won't play.
-            val local = intent.getStringExtra(EXTRA_KEY)?.let { Downloads(this).localFile(it) }
-            if (local != null) start(android.net.Uri.fromFile(local).toString(), url, intent.getLongExtra(EXTRA_START, 0L))
+            val local = intent.getStringExtra(EXTRA_KEY)?.let { Downloads(this).playUri(it) }
+            if (local != null) start(local.toString(), url, intent.getLongExtra(EXTRA_START, 0L))
             else start(url, null, intent.getLongExtra(EXTRA_START, 0L))
             handler.postDelayed(autosave, 30_000)
             val title = intent.getStringExtra(EXTRA_TITLE).orEmpty()

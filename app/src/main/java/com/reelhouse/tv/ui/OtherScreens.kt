@@ -154,6 +154,8 @@ fun SettingsScreen(vm: AppViewModel) {
             )
         }
         Spacer(Modifier.height(22.dp))
+        LocationSection(vm)
+        Spacer(Modifier.height(22.dp))
         SyncSettings(vm)
         Spacer(Modifier.height(22.dp))
         Text("LIBRARY", color = Palette.Accent, fontSize = 12.sp, fontWeight = FontWeight.Bold)

@@ -13,6 +13,8 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.widthIn
+import androidx.compose.runtime.staticCompositionLocalOf
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -37,7 +39,11 @@ import com.reelhouse.tv.data.DownloadItem
 import kotlinx.coroutines.delay
 import java.util.Locale
 
+/** Opens the system folder picker, or null on devices that don't have one. */
+val LocalPickFolder = staticCompositionLocalOf<(() -> Unit)?> { null }
+
 fun formatBytes(b: Long): String = when {
+    b < 0 -> "unknown"
     b >= 1L shl 30 -> String.format(Locale.US, "%.1f GB", b / (1L shl 30).toDouble())
     b >= 1L shl 20 -> String.format(Locale.US, "%.0f MB", b / (1L shl 20).toDouble())
     else -> "${b / 1024} KB"
@@ -88,11 +94,14 @@ fun DownloadsScreen(vm: AppViewModel, offline: Boolean = false) {
                         fontSize = 15.sp,
                     )
                 }
-                Text(
-                    "${formatBytes(vm.downloadUsed)} used · ${formatBytes(vm.downloadFree)} free on this device",
-                    color = Palette.Muted,
-                    fontSize = 13.sp,
-                )
+                if (!offline) {
+                    Spacer(Modifier.height(10.dp))
+                    LocationSection(vm)
+                }
+                if (vm.downloadUsed > 0) {
+                    Spacer(Modifier.height(6.dp))
+                    Text("${formatBytes(vm.downloadUsed)} downloaded", color = Palette.Muted, fontSize = 13.sp)
+                }
                 if (!offline && !isTv) {
                     Spacer(Modifier.height(8.dp))
                     Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
@@ -114,6 +123,81 @@ fun DownloadsScreen(vm: AppViewModel, offline: Boolean = false) {
         }
         items(items, key = { it.key }) { d ->
             DownloadRow(vm, d, if (d.key == items.firstOrNull()?.key) firstReq else null)
+        }
+    }
+}
+
+/** Where downloads are saved, and the list of places to choose from. */
+@Composable
+fun LocationSection(vm: AppViewModel) {
+    val isTv = LocalIsTv.current
+    val pick = LocalPickFolder.current
+    val choosing = vm.choosingLocation || vm.downloadTarget == null
+    LaunchedEffect(choosing) { if (choosing) vm.loadDownloadLocations() }
+
+    Text("SAVE DOWNLOADS TO", color = Palette.Accent, fontSize = 12.sp, fontWeight = FontWeight.Bold)
+    if (vm.downloadTarget != null) {
+        Text(vm.downloadTargetLabel ?: "…", color = Color.White, fontSize = 16.sp, fontWeight = FontWeight.SemiBold)
+        Text("${formatBytes(vm.downloadFree)} free", color = Palette.Muted, fontSize = 13.sp)
+    } else {
+        Text(
+            "Not chosen yet. Nothing is downloaded until you pick a place below. " +
+                "Plug in a USB drive first if you want to save there.",
+            color = Palette.Text,
+            fontSize = 14.sp,
+        )
+    }
+    vm.downloadNotice?.let { Text(it, color = Palette.Accent, fontSize = 13.sp) }
+    Spacer(Modifier.height(8.dp))
+    if (!choosing) {
+        ActionButton("Change location", onClick = { vm.choosingLocation = true }, compact = !isTv)
+        return
+    }
+    Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+        vm.downloadLocations.forEach { loc ->
+            LocationRow(
+                title = loc.label + if (loc.id == vm.downloadTarget) "  ✓" else "",
+                detail = loc.detail + if (loc.freeBytes >= 0) " · ${formatBytes(loc.freeBytes)} free" else "",
+                onClick = { vm.chooseDownloadLocation(loc.id) },
+            )
+        }
+        if (pick != null) {
+            LocationRow(
+                title = "Choose a folder…",
+                detail = "Pick any folder, including on a USB drive or SD card. Files stay if you uninstall Reelhouse.",
+                onClick = pick,
+            )
+        }
+        Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+            ActionButton("Refresh drives", onClick = { vm.loadDownloadLocations() }, compact = !isTv)
+            if (vm.downloadTarget != null) ActionButton("Cancel", onClick = { vm.choosingLocation = false }, compact = !isTv)
+        }
+        if (vm.downloadLocations.none { it.removable } && pick == null) {
+            Text(
+                "No external drive found. Plug one in, make sure the TV shows it under Settings › System › Storage, then tap Refresh drives.",
+                color = Palette.Muted,
+                fontSize = 13.sp,
+            )
+        }
+    }
+}
+
+@Composable
+private fun LocationRow(title: String, detail: String, onClick: () -> Unit) {
+    FocusBox(
+        onClick = onClick,
+        modifier = Modifier.widthIn(max = 640.dp).fillMaxWidth(),
+        shape = RoundedCornerShape(8.dp),
+        focusedScale = 1.02f,
+    ) {
+        Column(
+            Modifier
+                .fillMaxWidth()
+                .background(Palette.Surface2)
+                .padding(horizontal = 14.dp, vertical = 10.dp)
+        ) {
+            Text(title, color = Color.White, fontSize = 15.sp, fontWeight = FontWeight.SemiBold)
+            Text(detail, color = Palette.Muted, fontSize = 12.sp)
         }
     }
 }
