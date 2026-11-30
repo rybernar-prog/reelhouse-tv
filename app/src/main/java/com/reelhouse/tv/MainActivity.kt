@@ -69,7 +69,10 @@ import com.reelhouse.tv.ui.Palette
 import com.reelhouse.tv.ui.SearchScreen
 import com.reelhouse.tv.ui.SettingsScreen
 import com.reelhouse.tv.ui.fieldColors
+import androidx.lifecycle.lifecycleScope
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
 
 class MainActivity : ComponentActivity() {
     private val vm: AppViewModel by viewModels()
@@ -102,6 +105,26 @@ class MainActivity : ComponentActivity() {
         super.onResume()
         vm.refreshLocal()
     }
+
+    override fun onStart() {
+        super.onStart()
+        // Sync on open, on returning from the player, and every couple of minutes while on screen.
+        syncLoop?.cancel()
+        syncLoop = lifecycleScope.launch {
+            while (true) {
+                vm.syncNow()
+                delay(120_000)
+            }
+        }
+    }
+
+    override fun onStop() {
+        super.onStop()
+        syncLoop?.cancel()
+        syncLoop = null
+    }
+
+    private var syncLoop: Job? = null
 }
 
 @Composable

@@ -31,6 +31,7 @@ import androidx.media3.exoplayer.source.DefaultMediaSourceFactory
 import androidx.media3.ui.PlayerView
 import com.reelhouse.tv.data.ContinueEntry
 import com.reelhouse.tv.data.Prefs
+import com.reelhouse.tv.data.SyncManager
 import com.reelhouse.tv.data.USER_AGENT
 import com.reelhouse.tv.data.XtreamApi
 
@@ -42,6 +43,18 @@ class PlayerActivity : ComponentActivity() {
     private lateinit var prefs: Prefs
     private val handler = Handler(Looper.getMainLooper())
     private val hideOverlay = Runnable { overlay.visibility = View.GONE }
+    private var ticks = 0
+
+    /** Saves the resume point every 30 s while playing, and syncs it every 2 minutes. */
+    private val autosave = object : Runnable {
+        override fun run() {
+            if (player.isPlaying) {
+                saveProgress()
+                if (++ticks % 4 == 0) SyncManager.syncSoon(prefs)
+            }
+            handler.postDelayed(this, 30_000)
+        }
+    }
 
     private var live = false
     private var ids = IntArray(0)
@@ -73,6 +86,13 @@ class PlayerActivity : ComponentActivity() {
             .build()
         player.addListener(object : Player.Listener {
             override fun onPlayerError(error: PlaybackException) = handleError(error)
+            override fun onIsPlayingChanged(isPlaying: Boolean) {
+                // Pausing is often "I'll finish this on the other screen", so push it straight away.
+                if (!isPlaying && !live && player.playbackState == Player.STATE_READY) {
+                    saveProgress()
+                    SyncManager.syncSoon(prefs)
+                }
+            }
             override fun onPlaybackStateChanged(playbackState: Int) {
                 if (playbackState == Player.STATE_READY) {
                     errored = false
@@ -84,6 +104,7 @@ class PlayerActivity : ComponentActivity() {
                 if (playbackState == Player.STATE_ENDED && !live) {
                     intent.getStringExtra(EXTRA_KEY)?.let { prefs.markWatched(it) }
                     finishedSaved = true
+                    SyncManager.syncSoon(prefs)
                     finish()
                 }
             }
@@ -152,6 +173,7 @@ class PlayerActivity : ComponentActivity() {
                 return
             }
             start(url, null, intent.getLongExtra(EXTRA_START, 0L))
+            handler.postDelayed(autosave, 30_000)
             val title = intent.getStringExtra(EXTRA_TITLE).orEmpty()
             val sub = intent.getStringExtra(EXTRA_SUBTITLE)
             flash(if (sub.isNullOrBlank()) title else "$title\n$sub")
@@ -276,10 +298,17 @@ class PlayerActivity : ComponentActivity() {
         }
     }
 
+    override fun onPause() {
+        super.onPause()
+        // Save before the home screen comes back, so its Continue Watching row is current.
+        saveProgress()
+    }
+
     override fun onStop() {
         super.onStop()
         saveProgress()
         player.pause()
+        if (!live) SyncManager.syncSoon(prefs)
     }
 
     override fun onDestroy() {

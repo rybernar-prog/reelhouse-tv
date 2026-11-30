@@ -20,6 +20,7 @@ import com.reelhouse.tv.data.EpgEntry
 import com.reelhouse.tv.data.Episode
 import com.reelhouse.tv.data.Kind
 import com.reelhouse.tv.data.Prefs
+import com.reelhouse.tv.data.SyncManager
 import com.reelhouse.tv.data.Title
 import com.reelhouse.tv.data.XtreamApi
 import com.reelhouse.tv.data.str
@@ -155,6 +156,17 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
     var catalog by mutableStateOf<Catalog?>(null)
         private set
     private var aiJob: Job? = null
+
+    // ---------- Sync state ----------
+    var syncCode by mutableStateOf(prefs.syncCode)
+        private set
+    var syncing by mutableStateOf(false)
+        private set
+    var syncError by mutableStateOf<String?>(null)
+        private set
+    var lastSync by mutableStateOf(prefs.lastSync)
+        private set
+    private var syncJob: Job? = null
 
     private val detailCache = HashMap<String, Details>()
     private var heroJob: Job? = null
@@ -385,6 +397,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
     fun toggleFavorite(key: String) {
         prefs.toggleFavorite(key)
         favorites = prefs.favorites()
+        syncNow()
     }
 
     fun refreshLocal() {
@@ -540,6 +553,60 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
                 aiLoading = false
             }
         }
+    }
+
+    // ---------- Cross-device sync ----------
+
+    /** Pulls and pushes watch progress, watched marks, My List and last-played episodes. */
+    fun syncNow() {
+        if (syncCode == null || !SyncManager.configured || syncJob?.isActive == true) return
+        syncJob = viewModelScope.launch {
+            syncing = true
+            try {
+                SyncManager.sync(prefs)
+                syncError = null
+                lastSync = prefs.lastSync
+                refreshLocal()
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                syncError = when (e) {
+                    is UnknownHostException, is java.net.ConnectException, is SocketTimeoutException ->
+                        "Couldn't reach the sync server. Check your internet connection."
+                    else -> e.message ?: "Sync failed."
+                }
+            } finally {
+                syncing = false
+            }
+        }
+    }
+
+    fun createSyncCode() {
+        startSync(SyncManager.newCode())
+    }
+
+    /** Returns false if the code isn't valid. Nothing on this device is lost: both sides are merged. */
+    fun joinSync(input: String): Boolean {
+        val code = SyncManager.normalize(input) ?: run {
+            syncError = "That code doesn't look right. It's 8 letters and numbers, like RH-7K2Q-9XMD."
+            return false
+        }
+        startSync(code)
+        return true
+    }
+
+    private fun startSync(code: String) {
+        prefs.syncCode = code
+        syncCode = code
+        syncError = null
+        syncNow()
+    }
+
+    fun leaveSync() {
+        syncJob?.cancel()
+        prefs.syncCode = null
+        syncCode = null
+        syncError = null
     }
 
     fun chooseLiveFormat(format: String) {

@@ -33,7 +33,9 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.reelhouse.tv.AppViewModel
 import com.reelhouse.tv.Tab
+import android.text.format.DateUtils
 import com.reelhouse.tv.data.MODEL_FAST
+import com.reelhouse.tv.data.SyncManager
 import com.reelhouse.tv.data.MODEL_SMART
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.lazy.LazyRow
@@ -258,6 +260,8 @@ fun SettingsScreen(vm: AppViewModel) {
             )
         }
         Spacer(Modifier.height(22.dp))
+        SyncSettings(vm)
+        Spacer(Modifier.height(22.dp))
         AiSettings(vm)
         Spacer(Modifier.height(22.dp))
         Text("LIBRARY", color = Palette.Accent, fontSize = 12.sp, fontWeight = FontWeight.Bold)
@@ -284,6 +288,75 @@ fun fieldColors() = OutlinedTextFieldDefaults.colors(
     focusedContainerColor = Palette.Surface,
     unfocusedContainerColor = Palette.Surface,
 )
+
+@Composable
+private fun SyncSettings(vm: AppViewModel) {
+    val isTv = LocalIsTv.current
+    var draft by remember { mutableStateOf("") }
+    Text("SYNC ACROSS DEVICES", color = Palette.Accent, fontSize = 12.sp, fontWeight = FontWeight.Bold)
+    if (!SyncManager.configured) {
+        Text(
+            "Sync isn't set up in this build. Add the Firebase settings described in SYNC.md, then install the new build.",
+            color = Palette.Muted,
+            fontSize = 13.sp,
+        )
+        return
+    }
+    val code = vm.syncCode
+    if (code == null) {
+        Text(
+            "Keep your place, watched episodes and My List in step between your phone and TV.",
+            color = Palette.Text,
+            fontSize = 15.sp,
+        )
+        Text(
+            "On your first device, create a code. On the others, enter that code. Both devices need the same Xtream login.",
+            color = Palette.Muted,
+            fontSize = 13.sp,
+        )
+        Spacer(Modifier.height(8.dp))
+        ActionButton("Create sync code", onClick = { vm.createSyncCode() }, compact = !isTv)
+        Spacer(Modifier.height(10.dp))
+        OutlinedTextField(
+            value = draft,
+            onValueChange = { draft = it.uppercase().take(14) },
+            modifier = Modifier
+                .widthIn(max = 520.dp)
+                .fillMaxWidth(),
+            enabled = LocalInteractive.current,
+            singleLine = true,
+            placeholder = { Text("Code from your other device, e.g. RH-7K2Q-9XMD") },
+            keyboardOptions = KeyboardOptions(imeAction = ImeAction.Done),
+            keyboardActions = KeyboardActions(onDone = { if (vm.joinSync(draft)) draft = "" }),
+            colors = fieldColors(),
+        )
+        Spacer(Modifier.height(8.dp))
+        ActionButton("Join with this code", onClick = { if (vm.joinSync(draft)) draft = "" }, compact = !isTv)
+    } else {
+        Text("Sync code", color = Palette.Muted, fontSize = 13.sp)
+        Text(code, color = Color.White, fontSize = 28.sp, fontWeight = FontWeight.Bold, letterSpacing = 2.sp)
+        val status = when {
+            vm.syncing -> "Syncing…"
+            vm.lastSync > 0 -> "Last synced " + DateUtils.getRelativeTimeSpanString(vm.lastSync, System.currentTimeMillis(), DateUtils.MINUTE_IN_MILLIS)
+            else -> "Not synced yet"
+        }
+        Text(status, color = Palette.Text, fontSize = 15.sp)
+        Text(
+            "Enter this code on your other devices. Anyone with the code can see and change what you've watched, so keep it private.",
+            color = Palette.Muted,
+            fontSize = 13.sp,
+        )
+        Spacer(Modifier.height(8.dp))
+        Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+            ActionButton("Sync now", onClick = { vm.syncNow() }, compact = !isTv)
+            ActionButton("Turn off sync", onClick = { vm.leaveSync() }, compact = !isTv)
+        }
+    }
+    vm.syncError?.let {
+        Spacer(Modifier.height(6.dp))
+        Text(it, color = Palette.Accent, fontSize = 13.sp)
+    }
+}
 
 @Composable
 private fun AiSettings(vm: AppViewModel) {

@@ -25,6 +25,9 @@ jobs:
 
       - name: Build
         run: gradle assembleRelease --no-daemon --stacktrace
+        env:
+          FIREBASE_PROJECT_ID: ${{ vars.FIREBASE_PROJECT_ID }}
+          FIREBASE_API_KEY: ${{ vars.FIREBASE_API_KEY }}
 
       - name: Rename APK
         run: cp app/build/outputs/apk/release/app-release.apk Reelhouse.apk
