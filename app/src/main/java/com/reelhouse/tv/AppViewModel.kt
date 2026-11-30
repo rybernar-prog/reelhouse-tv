@@ -10,17 +10,22 @@ import androidx.compose.runtime.setValue
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import com.reelhouse.tv.data.Account
-import com.reelhouse.tv.data.AiSearch
-import com.reelhouse.tv.data.Catalog
 import com.reelhouse.tv.data.Category
 import com.reelhouse.tv.data.Channel
 import com.reelhouse.tv.data.ContinueEntry
 import com.reelhouse.tv.data.Details
+import com.reelhouse.tv.data.DlState
+import com.reelhouse.tv.data.DownloadItem
+import com.reelhouse.tv.data.Downloads
+import com.reelhouse.tv.data.DownloadLocation
+import com.reelhouse.tv.data.DownloadService
 import com.reelhouse.tv.data.EpgEntry
 import com.reelhouse.tv.data.Episode
 import com.reelhouse.tv.data.Kind
 import com.reelhouse.tv.data.Prefs
+import com.reelhouse.tv.data.SyncManager
 import com.reelhouse.tv.data.Title
+import com.reelhouse.tv.data.Tmdb
 import com.reelhouse.tv.data.XtreamApi
 import com.reelhouse.tv.data.str
 import kotlinx.coroutines.CancellationException
@@ -33,6 +38,7 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Semaphore
 import kotlinx.coroutines.sync.withPermit
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
 import org.json.JSONObject
 import java.net.SocketTimeoutException
 import java.net.UnknownHostException
@@ -41,7 +47,7 @@ import java.util.Date
 
 enum class Tab(val label: String) {
     HOME("Home"), MOVIES("Movies"), SERIES("Series"), LIVE("Live TV"),
-    SEARCH("Search"), MYLIST("My List"), SETTINGS("Settings")
+    SEARCH("Search"), MYLIST("My List"), DOWNLOADS("Downloads"), SETTINGS("Settings")
 }
 
 sealed interface Phase {
@@ -60,7 +66,7 @@ data class Shelf(
 const val RECENT = "__recent"
 const val ALL = "__all"
 
-private class Library(
+private data class Library(
     val auth: JSONObject,
     val movieCats: List<Category>,
     val seriesCats: List<Category>,
@@ -135,26 +141,53 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
     var liveFormat by mutableStateOf(prefs.liveFormat)
         private set
 
-    // ---------- AI search state ----------
-    var aiMode by mutableStateOf(false)
-    var aiQuery by mutableStateOf("")
-    var aiResults by mutableStateOf(emptyList<Pair<Title, String>>())
+    // ---------- Downloads state ----------
+    val downloads = Downloads(app)
+    /** Downloads by item key (movie "M:id" or episode "E:id"). */
+    var downloadMap by mutableStateOf(emptyMap<String, DownloadItem>())
         private set
-    var aiLoading by mutableStateOf(false)
+    var downloadFree by mutableStateOf(0L)
         private set
-    var aiError by mutableStateOf<String?>(null)
+    var downloadUsed by mutableStateOf(0L)
         private set
-    var aiAsked by mutableStateOf<String?>(null)
+    var allowMobileDownloads by mutableStateOf(downloads.allowMobileData)
         private set
-    var aiKeySet by mutableStateOf(prefs.aiKey.isNotBlank())
+    /** Where new downloads go ("file:…" or "tree:…"); null until the person chooses. */
+    var downloadTarget by mutableStateOf(downloads.target)
         private set
-    var aiKeyHint by mutableStateOf(keyHint(prefs.aiKey))
+    var downloadTargetLabel by mutableStateOf<String?>(null)
         private set
-    var aiModel by mutableStateOf(prefs.aiModel)
+    var downloadLocations by mutableStateOf(emptyList<DownloadLocation>())
         private set
-    var catalog by mutableStateOf<Catalog?>(null)
+    var choosingLocation by mutableStateOf(false)
+    var downloadNotice by mutableStateOf<String?>(null)
+    private var pendingDownloads: List<DownloadItem> = emptyList()
+    /** Shows the Downloads list when the library can't load (e.g. the server is down). */
+    var offlineDownloads by mutableStateOf(false)
+
+    // ---------- Sync state ----------
+    var syncCode by mutableStateOf(prefs.syncCode)
         private set
-    private var aiJob: Job? = null
+    var syncing by mutableStateOf(false)
+        private set
+    var syncError by mutableStateOf<String?>(null)
+        private set
+    var lastSync by mutableStateOf(prefs.lastSync)
+        private set
+    private var syncJob: Job? = null
+
+    // ---------- TMDB (genres, posters) ----------
+    private val tmdb by lazy { Tmdb(app.filesDir) }
+    /** The library as the provider sent it; TMDB data is layered on top of this. */
+    private var baseLib: Library? = null
+    private var tmdbJob: Job? = null
+    var autoplayNext by mutableStateOf(prefs.autoplayNext)
+        private set
+    var browseByGenre by mutableStateOf(prefs.browseByGenre)
+        private set
+    /** e.g. "Matched 8,123 of 9,400 titles", or null when TMDB isn't set up. */
+    var tmdbStatus by mutableStateOf<String?>(null)
+        private set
 
     private val detailCache = HashMap<String, Details>()
     private var heroJob: Job? = null
@@ -206,6 +239,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
 
     fun load() {
         val a = api ?: run { phase = Phase.Login; return }
+        offlineDownloads = false
         phase = Phase.Loading
         viewModelScope.launch {
             try {
@@ -221,12 +255,11 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
                         Library(auth.await(), mc.await(), sc.await(), lc.await(), m.await(), s.await(), l.await())
                     }
                 }
-                withContext(Dispatchers.Default) { index(lib) }
-                catalog = withContext(Dispatchers.Default) { Catalog.build(lib.movies, lib.series) }
+                baseLib = lib
+                withContext(Dispatchers.Default) { index(enriched(lib)) }
                 applyAuth(a.account, lib.auth)
-                movies = lib.movies
-                series = lib.series
                 liveCats = lib.liveCats
+                startTmdb()
                 if (lib.movies.isEmpty() && lib.series.isEmpty() && lib.channels.isEmpty()) {
                     phase = Phase.Error("Signed in, but the server returned no movies, series or channels.")
                 } else {
@@ -247,12 +280,79 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         recentSeries = lib.series.sortedByDescending { it.added }.take(40)
         ratedMovies = lib.movies.filter { it.rating in 7.0..10.0 }.sortedByDescending { it.added }.take(40)
         ratedSeries = lib.series.filter { it.rating in 7.0..10.0 }.sortedByDescending { it.added }.take(40)
-        movieRows = listOf(Shelf("Recently Added", recentMovies)) + catRows(lib.movieCats, moviesByCat)
-        seriesRows = listOf(Shelf("Recently Updated", recentSeries)) + catRows(lib.seriesCats, seriesByCat)
+        val byGenre = browseByGenre && Tmdb.configured
+        movieRows = listOf(Shelf("Recently Added", recentMovies)) +
+            if (byGenre) genreRows(lib.movies) else catRows(lib.movieCats, moviesByCat)
+        seriesRows = listOf(Shelf("Recently Updated", recentSeries)) +
+            if (byGenre) genreRows(lib.series) else catRows(lib.seriesCats, seriesByCat)
+        movies = lib.movies
+        series = lib.series
         titleIndex = (lib.movies + lib.series).associateBy { it.key }
         allChannels = lib.channels
         channelIndex = lib.channels.associateBy { it.id }
         channelsByCat = lib.channels.groupBy { it.categoryId }
+    }
+
+    /** One row per TMDB genre, biggest first, newest titles first; unmatched titles go in "Other". */
+    private fun genreRows(titles: List<Title>): List<Shelf> {
+        val byGenre = HashMap<String, MutableList<Title>>()
+        val other = ArrayList<Title>()
+        for (t in titles.sortedByDescending { it.added }) {
+            if (t.genres.isEmpty()) other += t else t.genres.forEach { byGenre.getOrPut(it) { ArrayList() } += t }
+        }
+        val rows = byGenre.entries.sortedByDescending { it.value.size }.map { Shelf(it.key, it.value) }
+        return if (other.isEmpty()) rows else rows + Shelf("Other", other)
+    }
+
+    private fun enriched(lib: Library): Library =
+        if (!Tmdb.configured) lib
+        else lib.copy(movies = lib.movies.map { tmdb.enrich(it) }, series = lib.series.map { tmdb.enrich(it) })
+
+    /** Looks up titles not yet on file at TMDB in the background, refreshing rows as results come in. */
+    private fun startTmdb() {
+        if (!Tmdb.configured) return
+        tmdbJob?.cancel()
+        tmdbJob = viewModelScope.launch {
+            val lib = baseLib ?: return@launch
+            val favs = favorites
+            val cont = continueList.map { it.titleKey }.toSet()
+            // What's on screen first: My List and Continue Watching, then newest additions.
+            val order = (lib.movies + lib.series).sortedWith(
+                compareByDescending<Title> { it.key in favs || it.key in cont }.thenByDescending { it.added }
+            )
+            updateTmdbStatus(lib)
+            runCatching {
+                tmdb.update(order) {
+                    val e = withContext(Dispatchers.Default) { enriched(lib) }
+                    withContext(Dispatchers.Main) {
+                        if (baseLib === lib) {
+                            withContext(Dispatchers.Default) { index(e) }
+                            refreshTitleState()
+                            updateTmdbStatus(lib)
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    private suspend fun updateTmdbStatus(lib: Library) {
+        val all = lib.movies + lib.series
+        val n = withContext(Dispatchers.Default) { tmdb.matchedCount(all) }
+        tmdbStatus = String.format(java.util.Locale.US, "Matched %,d of %,d titles", n, all.size)
+    }
+
+    /** Re-points open screens at the enriched copies of their titles. */
+    private fun refreshTitleState() {
+        heroTitle = heroTitle?.let { titleIndex[it.key] ?: it }
+        detailsFor = detailsFor?.let { titleIndex[it.key] ?: it }
+    }
+
+    fun chooseBrowseByGenre(on: Boolean) {
+        prefs.browseByGenre = on
+        browseByGenre = on
+        val lib = baseLib ?: return
+        viewModelScope.launch { withContext(Dispatchers.Default) { index(enriched(lib)) } }
     }
 
     private fun catRows(cats: List<Category>, byCat: Map<String, List<Title>>): List<Shelf> {
@@ -279,6 +379,8 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
     }
 
     fun logout() {
+        tmdbJob?.cancel()
+        baseLib = null
         prefs.account = null
         api = null
         movies = emptyList(); series = emptyList(); liveCats = emptyList()
@@ -286,7 +388,6 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         titleIndex = emptyMap(); allChannels = emptyList(); channelIndex = emptyMap(); channelsByCat = emptyMap()
         detailCache.clear(); epg.clear(); epgFetched.clear()
         heroTitle = null; heroDetails = null; detailsFor = null
-        catalog = null; aiResults = emptyList(); aiAsked = null; aiError = null
         tab = Tab.HOME
         phase = Phase.Login
     }
@@ -385,6 +486,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
     fun toggleFavorite(key: String) {
         prefs.toggleFavorite(key)
         favorites = prefs.favorites()
+        syncNow()
     }
 
     fun refreshLocal() {
@@ -404,7 +506,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         ctx.startActivity(
             PlayerActivity.vod(
                 ctx, a.movieUrl(t.id, d?.ext ?: t.ext), t.display, sub,
-                d?.backdrop ?: t.backdrop ?: t.poster, t.key, t.key, start,
+                t.backdrop ?: d?.backdrop ?: t.poster, t.key, t.key, start,
             )
         )
     }
@@ -427,15 +529,54 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
             PlayerActivity.vod(
                 ctx, a.episodeUrl(ep.id, ep.ext), s.display,
                 "S${ep.season}:E${ep.num} · ${ep.cleanTitle}",
-                ep.image ?: d?.backdrop ?: s.backdrop ?: s.poster, ep.key, s.key, start,
+                ep.image ?: s.backdrop ?: d?.backdrop ?: s.poster, ep.key, s.key, start,
+                seriesId = s.id, queue = episodeQueue(s, ep, d),
             )
         )
     }
 
+    /** The episodes after [ep], in order (specials only if we're already in them), for autoplay. */
+    private fun episodeQueue(s: Title, ep: Episode, d: Details?): List<QueueItem> {
+        val a = api ?: return emptyList()
+        val seasons = d?.seasons ?: return emptyList()
+        val all = seasons.keys.sortedWith(compareBy({ it == 0 }, { it }))
+            .flatMap { k -> seasons[k].orEmpty().sortedBy { it.num } }
+        val i = all.indexOfFirst { it.id == ep.id }
+        if (i < 0) return emptyList()
+        return all.drop(i + 1)
+            .filter { it.season != 0 || ep.season == 0 }
+            .take(30)
+            .map { e ->
+                QueueItem(
+                    e.key, a.episodeUrl(e.id, e.ext), "S${e.season}:E${e.num} · ${e.cleanTitle}",
+                    e.image ?: s.backdrop ?: d.backdrop ?: s.poster, e.id,
+                )
+            }
+    }
+
     fun resume(ctx: Context, e: ContinueEntry) {
-        ctx.startActivity(
-            PlayerActivity.vod(ctx, e.url, e.title, e.subtitle, e.poster, e.key, e.titleKey, e.position)
-        )
+        val series = titleIndex[e.titleKey]?.takeIf { it.kind == Kind.SERIES }
+        if (series == null) {
+            ctx.startActivity(PlayerActivity.vod(ctx, e.url, e.title, e.subtitle, e.poster, e.key, e.titleKey, e.position))
+            return
+        }
+        // An episode: load the series' episode list first (briefly) so the next one can autoplay.
+        viewModelScope.launch {
+            val d = withTimeoutOrNull(5_000) { fetchDetails(series) }
+            val epId = e.key.removePrefix("E:")
+            val ep = d?.seasons?.values?.flatten()?.firstOrNull { it.id == epId }
+            ctx.startActivity(
+                PlayerActivity.vod(
+                    ctx, e.url, e.title, e.subtitle, e.poster, e.key, e.titleKey, e.position,
+                    seriesId = series.id, queue = if (ep != null) episodeQueue(series, ep, d) else emptyList(),
+                )
+            )
+        }
+    }
+
+    fun chooseAutoplayNext(on: Boolean) {
+        prefs.autoplayNext = on
+        autoplayNext = on
     }
 
     // ---------- Live TV ----------
@@ -493,53 +634,227 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         )
     }
 
-    // ---------- AI search ----------
+    // ---------- Cross-device sync ----------
 
-    private fun keyHint(k: String): String? =
-        k.takeIf { it.isNotBlank() }?.let { if (it.length > 12) it.take(7) + "…" + it.takeLast(4) else "saved" }
-
-    fun saveAiKey(k: String) {
-        prefs.aiKey = k
-        aiKeySet = k.isNotBlank()
-        aiKeyHint = keyHint(k.trim())
-    }
-
-    fun chooseAiModel(m: String) {
-        prefs.aiModel = m
-        aiModel = m
-    }
-
-    fun askAi(q: String = aiQuery) {
-        val query = q.trim()
-        if (query.isEmpty()) return
-        aiQuery = query
-        val cat = catalog
-        if (cat == null || cat.count == 0) {
-            aiError = "Your library hasn't loaded yet."
-            return
-        }
-        if (!aiKeySet) {
-            aiError = "Add your Claude API key in Settings to use AI search."
-            return
-        }
-        aiJob?.cancel()
-        aiLoading = true
-        aiError = null
-        aiResults = emptyList()
-        aiAsked = query
-        aiJob = viewModelScope.launch {
+    /** Pulls and pushes watch progress, watched marks, My List and last-played episodes. */
+    fun syncNow() {
+        if (syncCode == null || !SyncManager.configured || syncJob?.isActive == true) return
+        syncJob = viewModelScope.launch {
+            syncing = true
             try {
-                val hits = withContext(Dispatchers.IO) { AiSearch(prefs.aiKey, prefs.aiModel).ask(cat, query) }
-                aiResults = hits.mapNotNull { h -> cat.byId[h.id]?.let { it to h.reason } }
-                if (aiResults.isEmpty()) aiError = "Nothing in your library matched that. Try describing it differently."
+                SyncManager.sync(prefs)
+                syncError = null
+                lastSync = prefs.lastSync
+                refreshLocal()
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {
-                aiError = e.message ?: "AI search failed."
+                syncError = when (e) {
+                    is UnknownHostException, is java.net.ConnectException, is SocketTimeoutException ->
+                        "Couldn't reach the sync server. Check your internet connection."
+                    else -> e.message ?: "Sync failed."
+                }
             } finally {
-                aiLoading = false
+                syncing = false
             }
         }
+    }
+
+    fun createSyncCode() {
+        startSync(SyncManager.newCode())
+    }
+
+    /** Returns false if the code isn't valid. Nothing on this device is lost: both sides are merged. */
+    fun joinSync(input: String): Boolean {
+        val code = SyncManager.normalize(input) ?: run {
+            syncError = "That code doesn't look right. It's 8 letters and numbers, like RH-7K2Q-9XMD."
+            return false
+        }
+        startSync(code)
+        return true
+    }
+
+    private fun startSync(code: String) {
+        prefs.syncCode = code
+        syncCode = code
+        syncError = null
+        syncNow()
+    }
+
+    fun leaveSync() {
+        syncJob?.cancel()
+        prefs.syncCode = null
+        syncCode = null
+        syncError = null
+    }
+
+    // ---------- Downloads ----------
+
+    val hasActiveDownloads: Boolean
+        get() = downloadMap.values.any { it.state == DlState.QUEUED || it.state == DlState.RUNNING }
+
+    fun refreshDownloads() {
+        viewModelScope.launch {
+            val r = withContext(Dispatchers.IO) {
+                val target = downloads.target
+                DlSnapshot(
+                    downloads.all(), downloads.usedBytes(), target, downloads.label(target),
+                    target?.let { runCatching { downloads.store(it).freeBytes() }.getOrDefault(-1L) } ?: -1L,
+                )
+            }
+            downloadMap = r.items.associateBy { it.key }
+            downloadUsed = r.used
+            downloadTarget = r.target
+            downloadTargetLabel = r.label
+            downloadFree = r.free
+        }
+    }
+
+    private class DlSnapshot(val items: List<DownloadItem>, val used: Long, val target: String?, val label: String?, val free: Long)
+
+    fun loadDownloadLocations() {
+        viewModelScope.launch {
+            downloadLocations = withContext(Dispatchers.IO) { downloads.locations() }
+        }
+    }
+
+    /** Opens the Downloads tab with the location list showing. */
+    fun openLocationChooser() {
+        closeDetails()
+        tab = Tab.DOWNLOADS
+        choosingLocation = true
+        loadDownloadLocations()
+    }
+
+    fun chooseDownloadLocation(id: String) {
+        downloads.setTarget(id)
+        afterLocationChosen()
+    }
+
+    fun chooseDownloadFolder(uri: Uri) {
+        viewModelScope.launch {
+            withContext(Dispatchers.IO) { downloads.setTreeTarget(uri) }
+            afterLocationChosen()
+        }
+    }
+
+    private fun afterLocationChosen() {
+        choosingLocation = false
+        downloadTarget = downloads.target
+        val pending = pendingDownloads
+        pendingDownloads = emptyList()
+        if (pending.isNotEmpty()) queueDownloads(pending) else refreshDownloads()
+    }
+
+    private fun queueDownloads(items: List<DownloadItem>) {
+        if (downloads.target == null) {
+            // Nothing is saved until the person says where: ask first, then queue these.
+            pendingDownloads = items
+            downloadNotice = "Choose where to save downloads first."
+            openLocationChooser()
+            return
+        }
+        downloadNotice = null
+        viewModelScope.launch {
+            withContext(Dispatchers.IO) { downloads.enqueue(items) }
+            DownloadService.kick(getApplication())
+            refreshDownloads()
+        }
+    }
+
+    /** Called when the app comes to the foreground: picks up downloads left unfinished. */
+    fun resumeDownloads() {
+        viewModelScope.launch(Dispatchers.IO) { DownloadService.kick(getApplication()) }
+    }
+
+    private fun fileBase(name: String): String =
+        name.replace(Regex("""[\\/:*?"<>|\p{Cntrl}]"""), " ").replace(Regex("\\s+"), " ").trim().take(80)
+
+    fun downloadMovie(t: Title, d: Details?) {
+        val a = api ?: return
+        val url = a.movieUrl(t.id, d?.ext ?: t.ext)
+        val year = d?.year ?: t.shownYear
+        val base = fileBase(t.display + if (year != null && !t.display.contains(year)) " ($year)" else "")
+        queueDownloads(
+            listOf(
+                DownloadItem(
+                    key = t.key, titleKey = t.key, title = t.display,
+                    subtitle = listOfNotNull(year, d?.genre).joinToString(" · ").ifBlank { null },
+                    poster = t.backdrop ?: d?.backdrop ?: t.poster, url = url,
+                    fileName = Downloads.fileNameFor("$base [${t.id}]", url), season = 0, episode = 0,
+                    added = System.currentTimeMillis(), target = "",
+                )
+            )
+        )
+    }
+
+    fun downloadEpisodes(s: Title, eps: List<Episode>, d: Details?) {
+        val a = api ?: return
+        val now = System.currentTimeMillis()
+        queueDownloads(
+            eps.sortedWith(compareBy({ it.season }, { it.num })).mapIndexed { i, ep ->
+                val url = a.episodeUrl(ep.id, ep.ext)
+                val tag = "S%02dE%02d".format(ep.season, ep.num)
+                DownloadItem(
+                    key = ep.key, titleKey = s.key, title = s.display,
+                    subtitle = "S${ep.season}:E${ep.num} · ${ep.cleanTitle}",
+                    poster = ep.image ?: s.backdrop ?: d?.backdrop ?: s.poster, url = url,
+                    fileName = Downloads.fileNameFor("${fileBase(s.display)} $tag [${ep.id}]", url),
+                    season = ep.season, episode = ep.num, added = now + i, target = "",
+                )
+            }
+        )
+    }
+
+    fun removeDownload(key: String) {
+        viewModelScope.launch {
+            withContext(Dispatchers.IO) { downloads.remove(key) }
+            refreshDownloads()
+        }
+    }
+
+    fun retryDownload(key: String) {
+        viewModelScope.launch {
+            withContext(Dispatchers.IO) { downloads.retry(key) }
+            DownloadService.kick(getApplication())
+            refreshDownloads()
+        }
+    }
+
+    fun setMobileDownloads(on: Boolean) {
+        downloads.allowMobileData = on
+        allowMobileDownloads = on
+    }
+
+    /** Status text for a whole season's download button, e.g. "⬇  Download Season 2" or "3 of 8 downloaded". */
+    fun seasonDownloadLabel(eps: List<Episode>, season: Int): String {
+        val name = if (season == 0) "Specials" else "Season $season"
+        val states = eps.map { downloadMap[it.key]?.state }
+        return when {
+            eps.isEmpty() -> "⬇  Download $name"
+            states.all { it == DlState.DONE } -> "✓  $name downloaded"
+            states.any { it == DlState.QUEUED || it == DlState.RUNNING } ->
+                "⬇  $name: ${states.count { it == DlState.DONE }} of ${eps.size}"
+            states.any { it == DlState.DONE } -> "⬇  Download rest of $name"
+            else -> "⬇  Download $name"
+        }
+    }
+
+    fun playDownload(ctx: Context, item: DownloadItem) {
+        // For an episode, the following downloaded episodes of the same show play next (works offline).
+        val queue = if (!item.titleKey.startsWith("S:")) emptyList() else downloadMap.values
+            .filter { it.titleKey == item.titleKey && it.state == DlState.DONE }
+            .sortedWith(compareBy({ it.season == 0 }, { it.season }, { it.episode }))
+            .dropWhile { it.key != item.key }
+            .drop(1)
+            .map { QueueItem(it.key, it.url, it.subtitle ?: "", it.poster, it.key.removePrefix("E:")) }
+        ctx.startActivity(
+            PlayerActivity.vod(
+                ctx, item.url, item.title, item.subtitle, item.poster, item.key, item.titleKey,
+                progress[item.key]?.first ?: 0L,
+                seriesId = item.titleKey.removePrefix("S:").toIntOrNull() ?: 0, queue = queue,
+            )
+        )
     }
 
     fun chooseLiveFormat(format: String) {

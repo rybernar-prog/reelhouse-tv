@@ -68,18 +68,52 @@ import com.reelhouse.tv.ui.MyListScreen
 import com.reelhouse.tv.ui.Palette
 import com.reelhouse.tv.ui.SearchScreen
 import com.reelhouse.tv.ui.SettingsScreen
+import com.reelhouse.tv.ui.DownloadsScreen
+import com.reelhouse.tv.ui.LocalPickFolder
+import android.Manifest
+import android.content.Intent
+import android.os.Build
+import androidx.activity.result.contract.ActivityResultContracts
+import com.reelhouse.tv.data.DlState
 import com.reelhouse.tv.ui.fieldColors
+import androidx.lifecycle.lifecycleScope
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
 
 class MainActivity : ComponentActivity() {
     private val vm: AppViewModel by viewModels()
+
+    /** System folder picker, used to save downloads to a USB drive or SD card folder. */
+    private val pickFolder = registerForActivityResult(ActivityResultContracts.OpenDocumentTree()) { uri ->
+        if (uri != null) vm.chooseDownloadFolder(uri)
+    }
+
+    private val askNotifications = registerForActivityResult(ActivityResultContracts.RequestPermission()) { }
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         val isTv = (getSystemService(UI_MODE_SERVICE) as UiModeManager).currentModeType == Configuration.UI_MODE_TYPE_TELEVISION ||
             packageManager.hasSystemFeature(PackageManager.FEATURE_LEANBACK)
+        // Some TVs don't ship the system folder picker; only offer it where it exists.
+        val canPick = Intent(Intent.ACTION_OPEN_DOCUMENT_TREE).resolveActivity(packageManager) != null
+        val picker: (() -> Unit)? = if (canPick) {
+            { runCatching { pickFolder.launch(null) } }
+        } else null
         setContent {
-            CompositionLocalProvider(LocalIsTv provides isTv) {
+            // Ask once to show download progress notifications (Android 13+), the first time something downloads.
+            LaunchedEffect(vm.hasActiveDownloads) {
+                if (vm.hasActiveDownloads && Build.VERSION.SDK_INT >= 33 &&
+                    checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED
+                ) {
+                    val p = getPreferences(MODE_PRIVATE)
+                    if (!p.getBoolean("asked_notif", false)) {
+                        p.edit().putBoolean("asked_notif", true).apply()
+                        askNotifications.launch(Manifest.permission.POST_NOTIFICATIONS)
+                    }
+                }
+            }
+            CompositionLocalProvider(LocalIsTv provides isTv, LocalPickFolder provides picker) {
             AppTheme {
                 Box(
                     Modifier
@@ -89,7 +123,19 @@ class MainActivity : ComponentActivity() {
                     when (val p = vm.phase) {
                         Phase.Login -> LoginScreen(vm)
                         Phase.Loading -> LoadingScreen()
-                        is Phase.Error -> ErrorScreen(p.message, onRetry = { vm.load() }, onSignOut = { vm.logout() })
+                        is Phase.Error -> if (vm.offlineDownloads) {
+                            BackHandler { vm.offlineDownloads = false }
+                            DownloadsScreen(vm, offline = true)
+                        } else {
+                            ErrorScreen(
+                                p.message,
+                                onRetry = { vm.load() },
+                                onSignOut = { vm.logout() },
+                                onDownloads = if (vm.downloadMap.values.any { it.state == DlState.DONE }) {
+                                    { vm.offlineDownloads = true }
+                                } else null,
+                            )
+                        }
                         Phase.Ready -> MainScreen(vm)
                     }
                 }
@@ -102,6 +148,38 @@ class MainActivity : ComponentActivity() {
         super.onResume()
         vm.refreshLocal()
     }
+
+    override fun onStart() {
+        super.onStart()
+        // Sync on open, on returning from the player, and every couple of minutes while on screen.
+        syncLoop?.cancel()
+        syncLoop = lifecycleScope.launch {
+            while (true) {
+                vm.syncNow()
+                delay(120_000)
+            }
+        }
+        vm.resumeDownloads()
+        // Keeps download progress current; quick while something is downloading, slow otherwise.
+        downloadLoop?.cancel()
+        downloadLoop = lifecycleScope.launch {
+            while (true) {
+                vm.refreshDownloads()
+                delay(if (vm.hasActiveDownloads) 1_500 else 15_000)
+            }
+        }
+    }
+
+    override fun onStop() {
+        super.onStop()
+        syncLoop?.cancel()
+        syncLoop = null
+        downloadLoop?.cancel()
+        downloadLoop = null
+    }
+
+    private var syncLoop: Job? = null
+    private var downloadLoop: Job? = null
 }
 
 @Composable
@@ -134,6 +212,7 @@ private fun MainScreen(vm: AppViewModel) {
                         Tab.LIVE -> LiveScreen(vm)
                         Tab.SEARCH -> SearchScreen(vm)
                         Tab.MYLIST -> MyListScreen(vm)
+                        Tab.DOWNLOADS -> DownloadsScreen(vm)
                         Tab.SETTINGS -> SettingsScreen(vm)
                     }
                 }
@@ -312,7 +391,7 @@ private fun LoadingScreen() {
 }
 
 @Composable
-private fun ErrorScreen(message: String, onRetry: () -> Unit, onSignOut: () -> Unit) {
+private fun ErrorScreen(message: String, onRetry: () -> Unit, onSignOut: () -> Unit, onDownloads: (() -> Unit)?) {
     val first = remember { FocusRequester() }
     val isTv = LocalIsTv.current
     LaunchedEffect(Unit) {
@@ -331,9 +410,15 @@ private fun ErrorScreen(message: String, onRetry: () -> Unit, onSignOut: () -> U
         Spacer(Modifier.height(10.dp))
         Text(message, color = Palette.Muted, fontSize = 16.sp, textAlign = TextAlign.Center)
         Spacer(Modifier.height(24.dp))
-        Row(horizontalArrangement = Arrangement.spacedBy(14.dp)) {
+        val buttons: @Composable () -> Unit = {
             ActionButton("Try again", onClick = onRetry, primary = true, requester = first)
+            if (onDownloads != null) ActionButton("⬇  Watch downloads", onClick = onDownloads)
             ActionButton("Sign out", onClick = onSignOut)
+        }
+        if (isTv) {
+            Row(horizontalArrangement = Arrangement.spacedBy(14.dp)) { buttons() }
+        } else {
+            Column(verticalArrangement = Arrangement.spacedBy(10.dp), horizontalAlignment = Alignment.CenterHorizontally) { buttons() }
         }
     }
 }

@@ -118,7 +118,7 @@ private fun TvBrowse(vm: AppViewModel, rows: List<Shelf>) {
 @Composable
 fun Hero(t: Title?, d: Details?, modifier: Modifier = Modifier) {
     Box(modifier.background(Palette.Bg)) {
-        val img = d?.backdrop ?: t?.backdrop ?: d?.poster ?: t?.poster
+        val img = t?.backdrop ?: d?.backdrop ?: t?.poster ?: d?.poster
         if (img != null) {
             AsyncImage(
                 model = img,
@@ -191,7 +191,7 @@ fun MetaLine(t: Title, d: Details?) {
         rating?.let { "★ " + String.format("%.1f", it) },
         d?.duration?.takeIf { t.kind == Kind.MOVIE },
         d?.seasons?.size?.takeIf { it > 0 }?.let { if (it == 1) "1 Season" else "$it Seasons" },
-        d?.genre,
+        t.genres.take(3).joinToString(", ").ifEmpty { null } ?: d?.genre,
     )
     Row(verticalAlignment = Alignment.CenterVertically) {
         Text(
@@ -252,7 +252,7 @@ private fun PhoneBrowse(vm: AppViewModel, rows: List<Shelf>) {
 @Composable
 private fun PhoneHero(vm: AppViewModel, t: Title, d: Details?, wide: Boolean) {
     val ctx = LocalContext.current
-    val img = if (wide) d?.backdrop ?: t.backdrop ?: t.poster ?: d?.poster
+    val img = if (wide) t.backdrop ?: d?.backdrop ?: t.poster ?: d?.poster
     else t.poster ?: d?.poster ?: d?.backdrop ?: t.backdrop
     val isFav = t.key in vm.favorites
     Box(

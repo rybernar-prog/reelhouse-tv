@@ -39,6 +39,9 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import coil.compose.AsyncImage
 import com.reelhouse.tv.AppViewModel
+import com.reelhouse.tv.Tab
+import com.reelhouse.tv.data.Details
+import com.reelhouse.tv.data.DlState
 import com.reelhouse.tv.data.Episode
 import com.reelhouse.tv.data.Kind
 import com.reelhouse.tv.data.Title
@@ -67,7 +70,7 @@ private fun TvDetails(vm: AppViewModel, t: Title) {
             .fillMaxSize()
             .background(Palette.Bg)
     ) {
-        val img = d?.backdrop ?: t.backdrop ?: d?.poster ?: t.poster
+        val img = t.backdrop ?: d?.backdrop ?: t.poster ?: d?.poster
         if (img != null) {
             AsyncImage(
                 model = img,
@@ -154,6 +157,9 @@ private fun TvDetails(vm: AppViewModel, t: Title) {
             Spacer(Modifier.height(22.dp))
 
             val next: Episode? = if (t.kind == Kind.SERIES) vm.nextEpisode(t, d) else null
+            val seasonList = d?.seasons?.keys?.toList().orEmpty()
+            val current = season ?: next?.season ?: seasonList.firstOrNull()
+            val seasonEps = current?.let { d?.seasons?.get(it) }.orEmpty()
             Row(horizontalArrangement = Arrangement.spacedBy(14.dp)) {
                 if (t.kind == Kind.MOVIE) {
                     val hasProgress = vm.progress[t.key] != null
@@ -184,11 +190,18 @@ private fun TvDetails(vm: AppViewModel, t: Title) {
                     if (isFav) "✓   My List" else "+   My List",
                     onClick = { vm.toggleFavorite(t.key) },
                 )
+                if (t.kind == Kind.MOVIE) {
+                    MovieDownloadButton(vm, t, d) { label, onClick -> ActionButton(label, onClick = onClick) }
+                } else if (current != null && seasonEps.isNotEmpty()) {
+                    ActionButton(
+                        vm.seasonDownloadLabel(seasonEps, current),
+                        onClick = { vm.downloadEpisodes(t, seasonEps, d) },
+                    )
+                }
             }
 
-            if (t.kind == Kind.SERIES && d != null && d.seasons.isNotEmpty()) {
-                val seasons = d.seasons.keys.toList()
-                val current = season ?: next?.season ?: seasons.first()
+            if (t.kind == Kind.SERIES && d != null && d.seasons.isNotEmpty() && current != null) {
+                val seasons = seasonList
                 Spacer(Modifier.height(26.dp))
                 LazyRow(
                     horizontalArrangement = Arrangement.spacedBy(8.dp),
@@ -208,13 +221,18 @@ private fun TvDetails(vm: AppViewModel, t: Title) {
                     contentPadding = PaddingValues(vertical = 12.dp, horizontal = 4.dp),
                 ) {
                     items(d.seasons[current].orEmpty()) { ep ->
-                        EpisodeCard(
-                            ep,
-                            fallbackImage = d.backdrop ?: t.backdrop ?: t.poster,
-                            progress = vm.progress[ep.key]?.let { (p, dur) -> if (dur > 0) p.toFloat() / dur else null },
-                            watched = ep.key in vm.watched,
-                            onClick = { vm.playEpisode(ctx, t, ep, d, resume = true) },
-                        )
+                        Column {
+                            EpisodeCard(
+                                ep,
+                                fallbackImage = t.backdrop ?: d.backdrop ?: t.poster,
+                                progress = vm.progress[ep.key]?.let { (p, dur) -> if (dur > 0) p.toFloat() / dur else null },
+                                watched = ep.key in vm.watched,
+                                downloaded = downloadLabel(vm.downloadMap[ep.key]),
+                                onClick = { vm.playEpisode(ctx, t, ep, d, resume = true) },
+                            )
+                            Spacer(Modifier.height(6.dp))
+                            EpisodeDownloadButton(vm, t, ep, d)
+                        }
                     }
                 }
             }
@@ -228,6 +246,7 @@ private fun EpisodeCard(
     fallbackImage: String?,
     progress: Float?,
     watched: Boolean,
+    downloaded: String?,
     onClick: () -> Unit,
 ) {
     Column(Modifier.width(240.dp)) {
@@ -273,6 +292,7 @@ private fun EpisodeCard(
                     fontSize = 11.sp,
                 )
             }
+            downloaded?.let { DownloadBadge(it, Modifier.align(Alignment.TopStart)) }
             if (progress != null && progress > 0f) ProgressBar(progress, Modifier.align(Alignment.BottomCenter))
         }
         Text(
@@ -316,7 +336,7 @@ private fun PhoneDetails(vm: AppViewModel, t: Title) {
                 .aspectRatio(16f / 9f)
                 .background(Palette.Surface)
         ) {
-            val img = d?.backdrop ?: t.backdrop ?: d?.poster ?: t.poster
+            val img = t.backdrop ?: d?.backdrop ?: t.poster ?: d?.poster
             if (img != null) {
                 AsyncImage(model = img, contentDescription = null, modifier = Modifier.fillMaxSize(), contentScale = ContentScale.Crop)
             }
@@ -373,6 +393,10 @@ private fun PhoneDetails(vm: AppViewModel, t: Title) {
             }
             Spacer(Modifier.height(8.dp))
             WideButton(if (isFav) "✓  In My List" else "+  My List", onClick = { vm.toggleFavorite(t.key) })
+            if (t.kind == Kind.MOVIE) {
+                Spacer(Modifier.height(8.dp))
+                MovieDownloadButton(vm, t, d) { label, onClick -> WideButton(label, onClick = onClick) }
+            }
 
             Spacer(Modifier.height(14.dp))
             val plot = d?.plot ?: t.plot
@@ -407,14 +431,22 @@ private fun PhoneDetails(vm: AppViewModel, t: Title) {
                     Chip(if (s == 0) "Specials" else "Season $s", selected = s == current, onClick = { season = s })
                 }
             }
+            val eps = d.seasons[current].orEmpty()
+            if (eps.isNotEmpty()) {
+                Spacer(Modifier.height(8.dp))
+                Box(Modifier.padding(horizontal = 16.dp)) {
+                    WideButton(vm.seasonDownloadLabel(eps, current), onClick = { vm.downloadEpisodes(t, eps, d) })
+                }
+            }
             Spacer(Modifier.height(8.dp))
-            d.seasons[current].orEmpty().forEach { ep ->
+            eps.forEach { ep ->
                 PhoneEpisodeRow(
                     ep,
-                    fallbackImage = d.backdrop ?: t.backdrop ?: t.poster,
+                    fallbackImage = t.backdrop ?: d.backdrop ?: t.poster,
                     progress = vm.progress[ep.key]?.let { (p, dur) -> if (dur > 0) p.toFloat() / dur else null },
                     watched = ep.key in vm.watched,
                     onClick = { vm.playEpisode(ctx, t, ep, d, resume = true) },
+                    download = { EpisodeDownloadButton(vm, t, ep, d) },
                 )
             }
         }
@@ -428,6 +460,7 @@ private fun PhoneEpisodeRow(
     progress: Float?,
     watched: Boolean,
     onClick: () -> Unit,
+    download: @Composable () -> Unit,
 ) {
     FocusBox(
         onClick = onClick,
@@ -483,4 +516,63 @@ private fun PhoneEpisodeRow(
             }
         }
     }
+    Box(Modifier.fillMaxWidth().padding(start = 168.dp, end = 12.dp, bottom = 4.dp)) { download() }
+}
+
+/** Download / progress / downloaded button for a movie. Tapping it while saved or in progress opens Downloads. */
+@Composable
+private fun MovieDownloadButton(
+    vm: AppViewModel,
+    t: Title,
+    d: Details?,
+    button: @Composable (String, () -> Unit) -> Unit,
+) {
+    val item = vm.downloadMap[t.key]
+    val label = when (item?.state) {
+        null -> "⬇  Download"
+        DlState.FAILED -> "⚠  Download failed · Retry"
+        DlState.DONE -> "✓  Downloaded"
+        else -> "⬇  " + downloadLabel(item)
+    }
+    button(label) {
+        when (item?.state) {
+            null -> vm.downloadMovie(t, d)
+            DlState.FAILED -> vm.retryDownload(t.key)
+            else -> { vm.closeDetails(); vm.tab = Tab.DOWNLOADS }
+        }
+    }
+}
+
+@Composable
+private fun EpisodeDownloadButton(vm: AppViewModel, s: Title, ep: Episode, d: Details?) {
+    val item = vm.downloadMap[ep.key]
+    Chip(
+        when (item?.state) {
+            null -> "⬇ Download"
+            DlState.FAILED -> "⚠ Retry"
+            DlState.DONE -> "✓ Downloaded"
+            else -> "⬇ " + downloadLabel(item)
+        },
+        selected = item?.state == DlState.DONE,
+        onClick = {
+            when (item?.state) {
+                null -> vm.downloadEpisodes(s, listOf(ep), d)
+                DlState.FAILED -> vm.retryDownload(ep.key)
+                else -> { vm.closeDetails(); vm.tab = Tab.DOWNLOADS }
+            }
+        },
+    )
+}
+
+@Composable
+private fun DownloadBadge(text: String, modifier: Modifier) {
+    Text(
+        (if (text == "Downloaded") "✓ " else "⬇ ") + text,
+        modifier
+            .padding(8.dp)
+            .background(Color.Black.copy(alpha = 0.7f))
+            .padding(horizontal = 6.dp, vertical = 2.dp),
+        color = Color.White,
+        fontSize = 11.sp,
+    )
 }

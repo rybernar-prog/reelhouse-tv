@@ -6,6 +6,11 @@ plugins {
 
 val buildNumber = System.getenv("GITHUB_RUN_NUMBER")?.toIntOrNull() ?: 1
 
+// Cross-device sync (Cloud Firestore). Set as GitHub repository variables for CI builds,
+// or in ~/.gradle/gradle.properties / local gradle.properties for local builds. Blank = sync hidden.
+fun syncSetting(name: String): String =
+    (System.getenv(name) ?: (project.findProperty(name) as String?) ?: "").trim().replace("\"", "")
+
 android {
     namespace = "com.reelhouse.tv"
     compileSdk = 34
@@ -16,6 +21,9 @@ android {
         targetSdk = 34
         versionCode = buildNumber
         versionName = "1.0.$buildNumber"
+        buildConfigField("String", "FIREBASE_PROJECT_ID", "\"${syncSetting("FIREBASE_PROJECT_ID")}\"")
+        buildConfigField("String", "FIREBASE_API_KEY", "\"${syncSetting("FIREBASE_API_KEY")}\"")
+        buildConfigField("String", "TMDB_API_KEY", "\"${syncSetting("TMDB_API_KEY")}\"")
     }
 
     signingConfigs {
@@ -43,6 +51,7 @@ android {
     }
     buildFeatures {
         compose = true
+        buildConfig = true
     }
     lint {
         checkReleaseBuilds = false
@@ -58,6 +67,7 @@ dependencies {
     implementation("androidx.compose.material3:material3")
 
     implementation("androidx.core:core-ktx:1.13.1")
+    implementation("androidx.documentfile:documentfile:1.0.1")
     implementation("androidx.activity:activity-compose:1.9.2")
     implementation("androidx.lifecycle:lifecycle-viewmodel-compose:2.8.6")
     implementation("androidx.lifecycle:lifecycle-runtime-ktx:2.8.6")
