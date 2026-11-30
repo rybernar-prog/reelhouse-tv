@@ -155,6 +155,8 @@ fun SettingsScreen(vm: AppViewModel) {
             )
         }
         Spacer(Modifier.height(22.dp))
+        PlaybackSettings(vm)
+        Spacer(Modifier.height(22.dp))
         BrowseSettings(vm)
         Spacer(Modifier.height(22.dp))
         LocationSection(vm)
@@ -185,6 +187,29 @@ fun fieldColors() = OutlinedTextFieldDefaults.colors(
     focusedContainerColor = Palette.Surface,
     unfocusedContainerColor = Palette.Surface,
 )
+
+@Composable
+private fun PlaybackSettings(vm: AppViewModel) {
+    Text("PLAYBACK", color = Palette.Accent, fontSize = 12.sp, fontWeight = FontWeight.Bold)
+    Text(
+        "When an episode's credits start, offer the next one and play it after 10 seconds. " +
+            "Reelhouse learns where each show's credits begin from when you usually stop watching.",
+        color = Palette.Muted,
+        fontSize = 13.sp,
+    )
+    Spacer(Modifier.height(6.dp))
+    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+        Chip("Autoplay next episode", selected = vm.autoplayNext, onClick = { vm.chooseAutoplayNext(true) })
+        Chip("Ask first", selected = !vm.autoplayNext, onClick = { vm.chooseAutoplayNext(false) })
+    }
+    Spacer(Modifier.height(4.dp))
+    Text(
+        if (LocalIsTv.current) "In the player, press ▲ (or the Menu or Subtitles button) for audio language and subtitles. Your choice is remembered for each show."
+        else "In the player, tap Audio & subtitles to change language. Your choice is remembered for each show.",
+        color = Palette.Muted,
+        fontSize = 13.sp,
+    )
+}
 
 @Composable
 private fun BrowseSettings(vm: AppViewModel) {

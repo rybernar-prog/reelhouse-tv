@@ -39,6 +39,46 @@ class Prefs(ctx: Context) {
         get() = sp.getBoolean("browse_genre", true)
         set(v) = sp.edit().putBoolean("browse_genre", v).apply()
 
+    /** Start the next episode automatically when the credits roll. */
+    var autoplayNext: Boolean
+        get() = sp.getBoolean("autoplay_next", true)
+        set(v) = sp.edit().putBoolean("autoplay_next", v).apply()
+
+    /**
+     * How long the end credits run for a series (ms before the end), learned from where the person
+     * usually stops watching. Null until learned.
+     */
+    fun creditsLength(seriesKey: String): Long? = sp.getLong("credits_$seriesKey", -1L).takeIf { it > 0 }
+
+    fun learnCredits(seriesKey: String, remainingMs: Long) {
+        val old = creditsLength(seriesKey)
+        // Smooth over several episodes so one early exit doesn't throw it off.
+        val v = if (old == null) remainingMs else (old * 2 + remainingMs) / 3
+        sp.edit().putLong("credits_$seriesKey", v.coerceIn(15_000L, 360_000L)).apply()
+    }
+
+    /** Saved audio/subtitle language for a show, falling back to the last choice made anywhere. */
+    fun trackPref(titleKey: String): com.reelhouse.tv.TrackPref? {
+        fun read(k: String): com.reelhouse.tv.TrackPref? {
+            val a = sp.getString("trk_a_$k", null)
+            val s = sp.getString("trk_s_$k", null)
+            return if (a == null && s == null) null else com.reelhouse.tv.TrackPref(a, s)
+        }
+        val show = read(titleKey)
+        val any = read("_all")
+        if (show == null) return any
+        return com.reelhouse.tv.TrackPref(show.audio ?: any?.audio, show.subtitles ?: any?.subtitles)
+    }
+
+    fun saveTrackPref(titleKey: String, audio: String?, subtitles: String?) {
+        val e = sp.edit()
+        for (k in listOf(titleKey, "_all")) {
+            audio?.let { e.putString("trk_a_$k", it) }
+            subtitles?.let { e.putString("trk_s_$k", it) }
+        }
+        e.apply()
+    }
+
     val liveFormat: String get() = sp.getString("live_fmt", "ts") ?: "ts"
 
     fun setLiveFormat(format: String, userChosen: Boolean) {

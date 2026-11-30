@@ -38,6 +38,7 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Semaphore
 import kotlinx.coroutines.sync.withPermit
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
 import org.json.JSONObject
 import java.net.SocketTimeoutException
 import java.net.UnknownHostException
@@ -180,6 +181,8 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
     /** The library as the provider sent it; TMDB data is layered on top of this. */
     private var baseLib: Library? = null
     private var tmdbJob: Job? = null
+    var autoplayNext by mutableStateOf(prefs.autoplayNext)
+        private set
     var browseByGenre by mutableStateOf(prefs.browseByGenre)
         private set
     /** e.g. "Matched 8,123 of 9,400 titles", or null when TMDB isn't set up. */
@@ -527,14 +530,53 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
                 ctx, a.episodeUrl(ep.id, ep.ext), s.display,
                 "S${ep.season}:E${ep.num} · ${ep.cleanTitle}",
                 ep.image ?: s.backdrop ?: d?.backdrop ?: s.poster, ep.key, s.key, start,
+                seriesId = s.id, queue = episodeQueue(s, ep, d),
             )
         )
     }
 
+    /** The episodes after [ep], in order (specials only if we're already in them), for autoplay. */
+    private fun episodeQueue(s: Title, ep: Episode, d: Details?): List<QueueItem> {
+        val a = api ?: return emptyList()
+        val seasons = d?.seasons ?: return emptyList()
+        val all = seasons.keys.sortedWith(compareBy({ it == 0 }, { it }))
+            .flatMap { k -> seasons[k].orEmpty().sortedBy { it.num } }
+        val i = all.indexOfFirst { it.id == ep.id }
+        if (i < 0) return emptyList()
+        return all.drop(i + 1)
+            .filter { it.season != 0 || ep.season == 0 }
+            .take(30)
+            .map { e ->
+                QueueItem(
+                    e.key, a.episodeUrl(e.id, e.ext), "S${e.season}:E${e.num} · ${e.cleanTitle}",
+                    e.image ?: s.backdrop ?: d.backdrop ?: s.poster, e.id,
+                )
+            }
+    }
+
     fun resume(ctx: Context, e: ContinueEntry) {
-        ctx.startActivity(
-            PlayerActivity.vod(ctx, e.url, e.title, e.subtitle, e.poster, e.key, e.titleKey, e.position)
-        )
+        val series = titleIndex[e.titleKey]?.takeIf { it.kind == Kind.SERIES }
+        if (series == null) {
+            ctx.startActivity(PlayerActivity.vod(ctx, e.url, e.title, e.subtitle, e.poster, e.key, e.titleKey, e.position))
+            return
+        }
+        // An episode: load the series' episode list first (briefly) so the next one can autoplay.
+        viewModelScope.launch {
+            val d = withTimeoutOrNull(5_000) { fetchDetails(series) }
+            val epId = e.key.removePrefix("E:")
+            val ep = d?.seasons?.values?.flatten()?.firstOrNull { it.id == epId }
+            ctx.startActivity(
+                PlayerActivity.vod(
+                    ctx, e.url, e.title, e.subtitle, e.poster, e.key, e.titleKey, e.position,
+                    seriesId = series.id, queue = if (ep != null) episodeQueue(series, ep, d) else emptyList(),
+                )
+            )
+        }
+    }
+
+    fun chooseAutoplayNext(on: Boolean) {
+        prefs.autoplayNext = on
+        autoplayNext = on
     }
 
     // ---------- Live TV ----------
@@ -799,10 +841,18 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
     }
 
     fun playDownload(ctx: Context, item: DownloadItem) {
+        // For an episode, the following downloaded episodes of the same show play next (works offline).
+        val queue = if (!item.titleKey.startsWith("S:")) emptyList() else downloadMap.values
+            .filter { it.titleKey == item.titleKey && it.state == DlState.DONE }
+            .sortedWith(compareBy({ it.season == 0 }, { it.season }, { it.episode }))
+            .dropWhile { it.key != item.key }
+            .drop(1)
+            .map { QueueItem(it.key, it.url, it.subtitle ?: "", it.poster, it.key.removePrefix("E:")) }
         ctx.startActivity(
             PlayerActivity.vod(
                 ctx, item.url, item.title, item.subtitle, item.poster, item.key, item.titleKey,
                 progress[item.key]?.first ?: 0L,
+                seriesId = item.titleKey.removePrefix("S:").toIntOrNull() ?: 0, queue = queue,
             )
         )
     }
