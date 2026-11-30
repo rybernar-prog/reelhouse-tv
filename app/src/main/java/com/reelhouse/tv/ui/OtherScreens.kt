@@ -32,6 +32,20 @@ import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.reelhouse.tv.AppViewModel
+import com.reelhouse.tv.Tab
+import com.reelhouse.tv.data.MODEL_FAST
+import com.reelhouse.tv.data.MODEL_SMART
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.lazy.LazyRow
+import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.text.KeyboardActions
+import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.text.input.PasswordVisualTransformation
+import androidx.compose.ui.text.style.TextOverflow
 import com.reelhouse.tv.data.Title
 import kotlinx.coroutines.delay
 
@@ -48,8 +62,17 @@ fun SearchScreen(vm: AppViewModel) {
     Column(
         Modifier
             .fillMaxSize()
-            .padding(start = sidePad(), end = sidePad(), top = if (LocalIsTv.current) 72.dp else 60.dp)
+            .padding(start = sidePad(), end = sidePad(), top = if (isTv) 72.dp else 60.dp)
     ) {
+        Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
+            Chip("Titles", selected = !vm.aiMode, onClick = { vm.aiMode = false })
+            Chip("✨ Ask AI", selected = vm.aiMode, onClick = { vm.aiMode = true })
+        }
+        Spacer(Modifier.height(10.dp))
+        if (vm.aiMode) {
+            AiSearchPanel(vm, fieldReq)
+            return@Column
+        }
         OutlinedTextField(
             value = vm.query,
             onValueChange = { vm.query = it },
@@ -59,15 +82,110 @@ fun SearchScreen(vm: AppViewModel) {
                 .focusRequester(fieldReq),
             enabled = LocalInteractive.current,
             singleLine = true,
-            placeholder = { Text("Search movies and series") },
+            placeholder = { Text("Search movies and series by name") },
             keyboardOptions = KeyboardOptions(imeAction = ImeAction.Search),
             colors = fieldColors(),
         )
         Spacer(Modifier.height(10.dp))
         if (vm.query.trim().length >= 2 && results.isEmpty()) {
-            Text("No matches for \"${vm.query.trim()}\".", color = Palette.Muted, fontSize = 16.sp)
+            Text("No matches for \"${vm.query.trim()}\". Try ✨ Ask AI to search by description.", color = Palette.Muted, fontSize = 16.sp)
         }
         TitleGrid(vm, results)
+    }
+}
+
+private val aiExamples = listOf(
+    "Cozy feel-good comedies for a rainy night",
+    "Mind-bending sci-fi like Inception",
+    "Anything with Denzel Washington",
+    "Short gripping thriller series to binge",
+    "Animated movies the whole family will like",
+    "80s and 90s action classics",
+)
+
+@Composable
+private fun AiSearchPanel(vm: AppViewModel, fieldReq: FocusRequester) {
+    val isTv = LocalIsTv.current
+    Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+        OutlinedTextField(
+            value = vm.aiQuery,
+            onValueChange = { vm.aiQuery = it },
+            modifier = Modifier
+                .weight(1f, fill = false)
+                .widthIn(max = 640.dp)
+                .fillMaxWidth()
+                .focusRequester(fieldReq),
+            enabled = LocalInteractive.current,
+            singleLine = isTv,
+            maxLines = 3,
+            placeholder = { Text("Describe what you feel like watching…") },
+            keyboardOptions = KeyboardOptions(imeAction = ImeAction.Search),
+            keyboardActions = KeyboardActions(onSearch = { vm.askAi() }),
+            colors = fieldColors(),
+        )
+        ActionButton(if (vm.aiLoading) "…" else "Find", onClick = { vm.askAi() }, primary = true, compact = !isTv)
+    }
+    Spacer(Modifier.height(10.dp))
+    when {
+        !vm.aiKeySet -> {
+            Text(
+                "AI search uses Claude with your own API key. Add one in Settings to turn it on.",
+                color = Palette.Muted,
+                fontSize = 15.sp,
+            )
+            Spacer(Modifier.height(10.dp))
+            ActionButton("Open Settings", onClick = { vm.tab = Tab.SETTINGS }, compact = !isTv)
+        }
+        vm.aiLoading -> {
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                CircularProgressIndicator(color = Palette.Accent, modifier = Modifier.size(22.dp), strokeWidth = 2.dp)
+                Spacer(Modifier.width(12.dp))
+                Text(
+                    "Reading your ${vm.catalog?.count ?: ""} titles for \"${vm.aiAsked}\"…",
+                    color = Palette.Muted,
+                    fontSize = 15.sp,
+                    maxLines = 2,
+                )
+            }
+        }
+        vm.aiError != null -> Text(vm.aiError ?: "", color = Palette.Accent, fontSize = 15.sp)
+        vm.aiResults.isNotEmpty() -> Text(
+            "${vm.aiResults.size} picks for \"${vm.aiAsked}\"",
+            color = Palette.Muted,
+            fontSize = 14.sp,
+            maxLines = 1,
+        )
+    }
+    if (vm.aiKeySet && vm.aiResults.isEmpty() && !vm.aiLoading) {
+        Spacer(Modifier.height(14.dp))
+        Text("TRY", color = Palette.Muted, fontSize = 12.sp, fontWeight = FontWeight.Bold)
+        Spacer(Modifier.height(6.dp))
+        LazyRow(horizontalArrangement = Arrangement.spacedBy(8.dp), contentPadding = PaddingValues(vertical = 4.dp)) {
+            items(aiExamples) { ex -> Chip(ex, selected = false, onClick = { vm.askAi(ex) }) }
+        }
+    }
+    val cell = if (isTv) 132.dp else 104.dp
+    LazyVerticalGrid(
+        columns = GridCells.Adaptive(cell),
+        contentPadding = PaddingValues(vertical = 14.dp, horizontal = if (isTv) 6.dp else 0.dp),
+        horizontalArrangement = Arrangement.spacedBy(if (isTv) 18.dp else 10.dp),
+        verticalArrangement = Arrangement.spacedBy(if (isTv) 18.dp else 14.dp),
+    ) {
+        items(vm.aiResults) { (t, reason) ->
+            Column {
+                PosterCard(t, onClick = { vm.openDetails(t) }, width = null)
+                Text(
+                    t.display,
+                    Modifier.padding(top = 6.dp),
+                    color = Palette.Text,
+                    fontSize = 13.sp,
+                    fontWeight = FontWeight.SemiBold,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
+                Text(reason, color = Palette.Muted, fontSize = 12.sp, lineHeight = 15.sp, maxLines = 3, overflow = TextOverflow.Ellipsis)
+            }
+        }
     }
 }
 
@@ -140,6 +258,8 @@ fun SettingsScreen(vm: AppViewModel) {
             )
         }
         Spacer(Modifier.height(22.dp))
+        AiSettings(vm)
+        Spacer(Modifier.height(22.dp))
         Text("LIBRARY", color = Palette.Accent, fontSize = 12.sp, fontWeight = FontWeight.Bold)
         Spacer(Modifier.height(8.dp))
         Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
@@ -164,3 +284,49 @@ fun fieldColors() = OutlinedTextFieldDefaults.colors(
     focusedContainerColor = Palette.Surface,
     unfocusedContainerColor = Palette.Surface,
 )
+
+@Composable
+private fun AiSettings(vm: AppViewModel) {
+    val isTv = LocalIsTv.current
+    var draft by remember { mutableStateOf("") }
+    Text("AI SEARCH", color = Palette.Accent, fontSize = 12.sp, fontWeight = FontWeight.Bold)
+    Text(
+        if (vm.aiKeySet) "Claude API key: ${vm.aiKeyHint}" else "Add a Claude API key from console.anthropic.com to search by description.",
+        color = Palette.Text,
+        fontSize = 15.sp,
+    )
+    vm.catalog?.let {
+        Text(
+            "Each search reads your ${it.count} titles (about ${it.approxTokens / 1000}k tokens), billed to your Anthropic account.",
+            color = Palette.Muted,
+            fontSize = 13.sp,
+        )
+    }
+    Spacer(Modifier.height(8.dp))
+    OutlinedTextField(
+        value = draft,
+        onValueChange = { draft = it },
+        modifier = Modifier
+            .widthIn(max = 520.dp)
+            .fillMaxWidth(),
+        enabled = LocalInteractive.current,
+        singleLine = true,
+        placeholder = { Text(if (vm.aiKeySet) "Paste a new key to replace it" else "sk-ant-…") },
+        visualTransformation = PasswordVisualTransformation(),
+        keyboardOptions = KeyboardOptions(imeAction = ImeAction.Done),
+        keyboardActions = KeyboardActions(onDone = { if (draft.isNotBlank()) { vm.saveAiKey(draft); draft = "" } }),
+        colors = fieldColors(),
+    )
+    Spacer(Modifier.height(8.dp))
+    Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+        ActionButton("Save key", onClick = { if (draft.isNotBlank()) { vm.saveAiKey(draft); draft = "" } }, compact = !isTv)
+        if (vm.aiKeySet) ActionButton("Remove key", onClick = { vm.saveAiKey("") }, compact = !isTv)
+    }
+    Spacer(Modifier.height(10.dp))
+    Text("Model", color = Palette.Muted, fontSize = 13.sp)
+    Spacer(Modifier.height(4.dp))
+    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+        Chip("Fast · Haiku", selected = vm.aiModel == MODEL_FAST, onClick = { vm.chooseAiModel(MODEL_FAST) })
+        Chip("Smarter · Sonnet", selected = vm.aiModel == MODEL_SMART, onClick = { vm.chooseAiModel(MODEL_SMART) })
+    }
+}

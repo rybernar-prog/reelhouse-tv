@@ -10,6 +10,8 @@ import androidx.compose.runtime.setValue
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import com.reelhouse.tv.data.Account
+import com.reelhouse.tv.data.AiSearch
+import com.reelhouse.tv.data.Catalog
 import com.reelhouse.tv.data.Category
 import com.reelhouse.tv.data.Channel
 import com.reelhouse.tv.data.ContinueEntry
@@ -133,6 +135,27 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
     var liveFormat by mutableStateOf(prefs.liveFormat)
         private set
 
+    // ---------- AI search state ----------
+    var aiMode by mutableStateOf(false)
+    var aiQuery by mutableStateOf("")
+    var aiResults by mutableStateOf(emptyList<Pair<Title, String>>())
+        private set
+    var aiLoading by mutableStateOf(false)
+        private set
+    var aiError by mutableStateOf<String?>(null)
+        private set
+    var aiAsked by mutableStateOf<String?>(null)
+        private set
+    var aiKeySet by mutableStateOf(prefs.aiKey.isNotBlank())
+        private set
+    var aiKeyHint by mutableStateOf(keyHint(prefs.aiKey))
+        private set
+    var aiModel by mutableStateOf(prefs.aiModel)
+        private set
+    var catalog by mutableStateOf<Catalog?>(null)
+        private set
+    private var aiJob: Job? = null
+
     private val detailCache = HashMap<String, Details>()
     private var heroJob: Job? = null
     private var epgJob: Job? = null
@@ -199,6 +222,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
                     }
                 }
                 withContext(Dispatchers.Default) { index(lib) }
+                catalog = withContext(Dispatchers.Default) { Catalog.build(lib.movies, lib.series) }
                 applyAuth(a.account, lib.auth)
                 movies = lib.movies
                 series = lib.series
@@ -262,6 +286,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         titleIndex = emptyMap(); allChannels = emptyList(); channelIndex = emptyMap(); channelsByCat = emptyMap()
         detailCache.clear(); epg.clear(); epgFetched.clear()
         heroTitle = null; heroDetails = null; detailsFor = null
+        catalog = null; aiResults = emptyList(); aiAsked = null; aiError = null
         tab = Tab.HOME
         phase = Phase.Login
     }
@@ -466,6 +491,55 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
                 index - from,
             )
         )
+    }
+
+    // ---------- AI search ----------
+
+    private fun keyHint(k: String): String? =
+        k.takeIf { it.isNotBlank() }?.let { if (it.length > 12) it.take(7) + "…" + it.takeLast(4) else "saved" }
+
+    fun saveAiKey(k: String) {
+        prefs.aiKey = k
+        aiKeySet = k.isNotBlank()
+        aiKeyHint = keyHint(k.trim())
+    }
+
+    fun chooseAiModel(m: String) {
+        prefs.aiModel = m
+        aiModel = m
+    }
+
+    fun askAi(q: String = aiQuery) {
+        val query = q.trim()
+        if (query.isEmpty()) return
+        aiQuery = query
+        val cat = catalog
+        if (cat == null || cat.count == 0) {
+            aiError = "Your library hasn't loaded yet."
+            return
+        }
+        if (!aiKeySet) {
+            aiError = "Add your Claude API key in Settings to use AI search."
+            return
+        }
+        aiJob?.cancel()
+        aiLoading = true
+        aiError = null
+        aiResults = emptyList()
+        aiAsked = query
+        aiJob = viewModelScope.launch {
+            try {
+                val hits = withContext(Dispatchers.IO) { AiSearch(prefs.aiKey, prefs.aiModel).ask(cat, query) }
+                aiResults = hits.mapNotNull { h -> cat.byId[h.id]?.let { it to h.reason } }
+                if (aiResults.isEmpty()) aiError = "Nothing in your library matched that. Try describing it differently."
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                aiError = e.message ?: "AI search failed."
+            } finally {
+                aiLoading = false
+            }
+        }
     }
 
     fun chooseLiveFormat(format: String) {

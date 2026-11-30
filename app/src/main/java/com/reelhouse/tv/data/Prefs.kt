@@ -20,6 +20,14 @@ class Prefs(ctx: Context) {
             e.apply()
         }
 
+    var aiKey: String
+        get() = sp.getString("ai_key", "") ?: ""
+        set(v) = sp.edit().putString("ai_key", v.trim()).apply()
+
+    var aiModel: String
+        get() = sp.getString("ai_model", MODEL_FAST) ?: MODEL_FAST
+        set(v) = sp.edit().putString("ai_model", v).apply()
+
     val liveFormat: String get() = sp.getString("live_fmt", "ts") ?: "ts"
 
     fun setLiveFormat(format: String, userChosen: Boolean) {
