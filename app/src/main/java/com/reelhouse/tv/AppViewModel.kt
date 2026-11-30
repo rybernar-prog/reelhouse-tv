@@ -1,0 +1,459 @@
+package com.reelhouse.tv
+
+import android.app.Application
+import android.content.Context
+import android.net.Uri
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateMapOf
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.setValue
+import androidx.lifecycle.AndroidViewModel
+import androidx.lifecycle.viewModelScope
+import com.reelhouse.tv.data.Account
+import com.reelhouse.tv.data.Category
+import com.reelhouse.tv.data.Channel
+import com.reelhouse.tv.data.ContinueEntry
+import com.reelhouse.tv.data.Details
+import com.reelhouse.tv.data.EpgEntry
+import com.reelhouse.tv.data.Episode
+import com.reelhouse.tv.data.Kind
+import com.reelhouse.tv.data.Prefs
+import com.reelhouse.tv.data.Title
+import com.reelhouse.tv.data.XtreamApi
+import com.reelhouse.tv.data.str
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.async
+import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
+import org.json.JSONObject
+import java.net.SocketTimeoutException
+import java.net.UnknownHostException
+import java.text.DateFormat
+import java.util.Date
+
+enum class Tab(val label: String) {
+    HOME("Home"), MOVIES("Movies"), SERIES("Series"), LIVE("Live TV"),
+    SEARCH("Search"), MYLIST("My List"), SETTINGS("Settings")
+}
+
+sealed interface Phase {
+    data object Login : Phase
+    data object Loading : Phase
+    data class Error(val message: String) : Phase
+    data object Ready : Phase
+}
+
+data class Shelf(
+    val title: String,
+    val titles: List<Title> = emptyList(),
+    val resumes: List<ContinueEntry> = emptyList(),
+)
+
+const val RECENT = "__recent"
+const val ALL = "__all"
+
+private class Library(
+    val auth: JSONObject,
+    val movieCats: List<Category>,
+    val seriesCats: List<Category>,
+    val liveCats: List<Category>,
+    val movies: List<Title>,
+    val series: List<Title>,
+    val channels: List<Channel>,
+)
+
+class AppViewModel(app: Application) : AndroidViewModel(app) {
+    val prefs = Prefs(app)
+    private var api: XtreamApi? = null
+
+    var phase by mutableStateOf<Phase>(Phase.Login)
+        private set
+    var tab by mutableStateOf(Tab.HOME)
+    var loginError by mutableStateOf<String?>(null)
+        private set
+    var loggingIn by mutableStateOf(false)
+        private set
+
+    var movies by mutableStateOf(emptyList<Title>())
+        private set
+    var series by mutableStateOf(emptyList<Title>())
+        private set
+    var liveCats by mutableStateOf(emptyList<Category>())
+        private set
+    var movieRows by mutableStateOf(emptyList<Shelf>())
+        private set
+    var seriesRows by mutableStateOf(emptyList<Shelf>())
+        private set
+    private var recentMovies = emptyList<Title>()
+    private var recentSeries = emptyList<Title>()
+    private var ratedMovies = emptyList<Title>()
+    private var ratedSeries = emptyList<Title>()
+    private var titleIndex: Map<String, Title> = emptyMap()
+    private var allChannels: List<Channel> = emptyList()
+    private var channelIndex: Map<Int, Channel> = emptyMap()
+    private var channelsByCat: Map<String, List<Channel>> = emptyMap()
+
+    var continueList by mutableStateOf(prefs.continueList())
+        private set
+    var progress by mutableStateOf(prefs.allProgress())
+        private set
+    var watched by mutableStateOf(prefs.watched())
+        private set
+    var favorites by mutableStateOf(prefs.favorites())
+        private set
+    var recentChannels by mutableStateOf(prefs.recentChannels())
+        private set
+
+    var heroTitle by mutableStateOf<Title?>(null)
+        private set
+    var heroDetails by mutableStateOf<Details?>(null)
+        private set
+    var detailsFor by mutableStateOf<Title?>(null)
+        private set
+    var details by mutableStateOf<Details?>(null)
+        private set
+    var detailsError by mutableStateOf<String?>(null)
+        private set
+
+    var liveCat by mutableStateOf(if (prefs.recentChannels().isEmpty()) ALL else RECENT)
+    var focusedChannel by mutableStateOf<Channel?>(null)
+        private set
+    val epg = mutableStateMapOf<Int, List<EpgEntry>>()
+    private val epgFetched = HashMap<Int, Long>()
+
+    var query by mutableStateOf("")
+    var accountInfo by mutableStateOf(emptyList<String>())
+        private set
+    var liveFormat by mutableStateOf(prefs.liveFormat)
+        private set
+
+    private val detailCache = HashMap<String, Details>()
+    private var heroJob: Job? = null
+    private var epgJob: Job? = null
+
+    init {
+        prefs.account?.let {
+            api = XtreamApi(it)
+            load()
+        }
+    }
+
+    // ---------- Login & loading ----------
+
+    fun login(serverIn: String, userIn: String, passIn: String) {
+        if (loggingIn) return
+        var server = serverIn.trim()
+        var user = userIn.trim()
+        var pass = passIn.trim()
+        if (server.contains("username=", ignoreCase = true)) {
+            val uri = Uri.parse(if (server.contains("://")) server else "http://$server")
+            if (user.isEmpty()) user = uri.getQueryParameter("username").orEmpty()
+            if (pass.isEmpty()) pass = uri.getQueryParameter("password").orEmpty()
+            server = "${uri.scheme}://${uri.encodedAuthority}"
+        }
+        if (server.isBlank() || user.isBlank() || pass.isBlank()) {
+            loginError = "Please fill in the server, username and password"
+            return
+        }
+        val account = Account(XtreamApi.normalizeServer(server), user, pass)
+        loggingIn = true
+        loginError = null
+        viewModelScope.launch {
+            try {
+                val a = XtreamApi(account)
+                withContext(Dispatchers.IO) { a.authenticate() }
+                prefs.account = account
+                api = a
+                load()
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                loginError = friendly(e)
+            } finally {
+                loggingIn = false
+            }
+        }
+    }
+
+    fun load() {
+        val a = api ?: run { phase = Phase.Login; return }
+        phase = Phase.Loading
+        viewModelScope.launch {
+            try {
+                val lib = withContext(Dispatchers.IO) {
+                    coroutineScope {
+                        val auth = async { a.authenticate() }
+                        val mc = async { runCatching { a.categories("get_vod_categories") }.getOrDefault(emptyList()) }
+                        val sc = async { runCatching { a.categories("get_series_categories") }.getOrDefault(emptyList()) }
+                        val lc = async { runCatching { a.categories("get_live_categories") }.getOrDefault(emptyList()) }
+                        val m = async { runCatching { a.movies() }.getOrDefault(emptyList()) }
+                        val s = async { runCatching { a.series() }.getOrDefault(emptyList()) }
+                        val l = async { runCatching { a.channels() }.getOrDefault(emptyList()) }
+                        Library(auth.await(), mc.await(), sc.await(), lc.await(), m.await(), s.await(), l.await())
+                    }
+                }
+                withContext(Dispatchers.Default) { index(lib) }
+                applyAuth(a.account, lib.auth)
+                movies = lib.movies
+                series = lib.series
+                liveCats = lib.liveCats
+                if (lib.movies.isEmpty() && lib.series.isEmpty() && lib.channels.isEmpty()) {
+                    phase = Phase.Error("Signed in, but the server returned no movies, series or channels.")
+                } else {
+                    phase = Phase.Ready
+                }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                phase = Phase.Error(friendly(e))
+            }
+        }
+    }
+
+    private fun index(lib: Library) {
+        val moviesByCat = lib.movies.groupBy { it.categoryId }
+        val seriesByCat = lib.series.groupBy { it.categoryId }
+        recentMovies = lib.movies.sortedByDescending { it.added }.take(40)
+        recentSeries = lib.series.sortedByDescending { it.added }.take(40)
+        ratedMovies = lib.movies.filter { it.rating in 7.0..10.0 }.sortedByDescending { it.added }.take(40)
+        ratedSeries = lib.series.filter { it.rating in 7.0..10.0 }.sortedByDescending { it.added }.take(40)
+        movieRows = listOf(Shelf("Recently Added", recentMovies)) + catRows(lib.movieCats, moviesByCat)
+        seriesRows = listOf(Shelf("Recently Updated", recentSeries)) + catRows(lib.seriesCats, seriesByCat)
+        titleIndex = (lib.movies + lib.series).associateBy { it.key }
+        allChannels = lib.channels
+        channelIndex = lib.channels.associateBy { it.id }
+        channelsByCat = lib.channels.groupBy { it.categoryId }
+    }
+
+    private fun catRows(cats: List<Category>, byCat: Map<String, List<Title>>): List<Shelf> {
+        val known = cats.mapNotNull { c -> byCat[c.id]?.takeIf { it.isNotEmpty() }?.let { Shelf(c.name, it) } }
+        val knownIds = cats.map { it.id }.toSet()
+        val other = byCat.filterKeys { it !in knownIds }.values.flatten()
+        return if (other.isEmpty()) known else known + Shelf("More", other)
+    }
+
+    private fun applyAuth(account: Account, auth: JSONObject) {
+        val ui = auth.optJSONObject("user_info")
+        val exp = ui?.str("exp_date")?.toLongOrNull()?.let { DateFormat.getDateInstance().format(Date(it * 1000)) }
+        val formats = ui?.optJSONArray("allowed_output_formats")?.let { a -> (0 until a.length()).map { a.optString(it) } }
+            ?: emptyList()
+        if (formats.isNotEmpty() && "ts" !in formats && "m3u8" in formats) prefs.setLiveFormat("m3u8", userChosen = false)
+        liveFormat = prefs.liveFormat
+        accountInfo = listOfNotNull(
+            "Server: ${account.server}",
+            "Username: ${account.user}",
+            ui?.str("status")?.let { "Status: $it" },
+            "Expires: ${exp ?: "Never"}",
+            ui?.str("max_connections")?.let { "Connections: ${ui.str("active_cons") ?: "0"} of $it in use" },
+        )
+    }
+
+    fun logout() {
+        prefs.account = null
+        api = null
+        movies = emptyList(); series = emptyList(); liveCats = emptyList()
+        movieRows = emptyList(); seriesRows = emptyList()
+        titleIndex = emptyMap(); allChannels = emptyList(); channelIndex = emptyMap(); channelsByCat = emptyMap()
+        detailCache.clear(); epg.clear(); epgFetched.clear()
+        heroTitle = null; heroDetails = null; detailsFor = null
+        tab = Tab.HOME
+        phase = Phase.Login
+    }
+
+    private fun friendly(e: Exception): String = when (e) {
+        is UnknownHostException -> "Can't find that server — check the URL"
+        is SocketTimeoutException -> "The server took too long to respond. Try again."
+        is java.net.ConnectException -> "Couldn't connect — check the URL and port"
+        else -> e.message ?: "Something went wrong (${e.javaClass.simpleName})"
+    }
+
+    // ---------- Browse ----------
+
+    fun homeRows(): List<Shelf> {
+        val rows = mutableListOf<Shelf>()
+        if (continueList.isNotEmpty()) rows += Shelf("Continue Watching", resumes = continueList)
+        val favs = favorites.mapNotNull { titleIndex[it] }
+        if (favs.isNotEmpty()) rows += Shelf("My List", favs)
+        rows += Shelf("New Movies", recentMovies)
+        rows += Shelf("New & Updated Series", recentSeries)
+        rows += Shelf("Highly Rated Movies", ratedMovies)
+        rows += Shelf("Highly Rated Series", ratedSeries)
+        val mr = movieRows.drop(1)
+        val sr = seriesRows.drop(1)
+        for (i in 0 until minOf(maxOf(mr.size, sr.size), 6)) {
+            mr.getOrNull(i)?.let { rows += it.copy(title = "Movies · ${it.title}") }
+            sr.getOrNull(i)?.let { rows += it.copy(title = "Series · ${it.title}") }
+        }
+        return rows.filter { it.titles.isNotEmpty() || it.resumes.isNotEmpty() }
+    }
+
+    fun favoriteTitles(): List<Title> = favorites.mapNotNull { titleIndex[it] }.sortedBy { it.display }
+
+    fun search(q: String): List<Title> {
+        val s = q.trim().lowercase()
+        if (s.length < 2) return emptyList()
+        return (movies.asSequence() + series.asSequence())
+            .filter { it.display.lowercase().contains(s) }
+            .take(400)
+            .sortedBy { if (it.display.lowercase().startsWith(s)) 0 else 1 }
+            .take(150)
+            .toList()
+    }
+
+    fun onFocusTitle(t: Title) {
+        if (heroTitle?.key == t.key) return
+        heroTitle = t
+        heroDetails = detailCache[t.key]
+        heroJob?.cancel()
+        if (heroDetails == null) {
+            heroJob = viewModelScope.launch {
+                delay(500)
+                val d = fetchDetails(t)
+                if (heroTitle?.key == t.key) heroDetails = d
+            }
+        }
+    }
+
+    fun onFocusResume(e: ContinueEntry) {
+        titleIndex[e.titleKey]?.let { onFocusTitle(it) }
+    }
+
+    private suspend fun fetchDetails(t: Title): Details? {
+        detailCache[t.key]?.let { return it }
+        val a = api ?: return null
+        val d = withContext(Dispatchers.IO) {
+            runCatching { if (t.kind == Kind.MOVIE) a.movieInfo(t.id) else a.seriesInfo(t.id) }.getOrNull()
+        }
+        if (d != null) detailCache[t.key] = d
+        return d
+    }
+
+    fun openDetails(t: Title) {
+        detailsFor = t
+        details = detailCache[t.key]
+        detailsError = null
+        if (details == null) {
+            viewModelScope.launch {
+                val d = fetchDetails(t)
+                if (detailsFor?.key == t.key) {
+                    details = d
+                    if (d == null) detailsError = "Couldn't load details from the server."
+                }
+            }
+        }
+    }
+
+    fun openDetails(e: ContinueEntry) {
+        titleIndex[e.titleKey]?.let { openDetails(it) }
+    }
+
+    fun closeDetails() {
+        detailsFor = null
+    }
+
+    fun toggleFavorite(key: String) {
+        prefs.toggleFavorite(key)
+        favorites = prefs.favorites()
+    }
+
+    fun refreshLocal() {
+        continueList = prefs.continueList()
+        progress = prefs.allProgress()
+        watched = prefs.watched()
+        favorites = prefs.favorites()
+        recentChannels = prefs.recentChannels()
+    }
+
+    // ---------- Playback ----------
+
+    fun playMovie(ctx: Context, t: Title, d: Details?, resume: Boolean) {
+        val a = api ?: return
+        val start = if (resume) progress[t.key]?.first ?: 0L else 0L
+        val sub = listOfNotNull(d?.year ?: t.shownYear, d?.genre).joinToString(" · ").ifBlank { null }
+        ctx.startActivity(
+            PlayerActivity.vod(
+                ctx, a.movieUrl(t.id, d?.ext ?: t.ext), t.display, sub,
+                d?.backdrop ?: t.backdrop ?: t.poster, t.key, t.key, start,
+            )
+        )
+    }
+
+    fun nextEpisode(t: Title, d: Details?): Episode? {
+        val all = d?.seasons?.values?.flatten() ?: return null
+        if (all.isEmpty()) return null
+        val lastId = prefs.lastEpisode(t.id)
+        val idx = if (lastId == null) -1 else all.indexOfFirst { it.id == lastId }
+        if (idx < 0) return all.first()
+        val ep = all[idx]
+        return if (ep.key in watched) all.getOrNull(idx + 1) ?: ep else ep
+    }
+
+    fun playEpisode(ctx: Context, s: Title, ep: Episode, d: Details?, resume: Boolean) {
+        val a = api ?: return
+        prefs.setLastEpisode(s.id, ep.id)
+        val start = if (resume) progress[ep.key]?.first ?: 0L else 0L
+        ctx.startActivity(
+            PlayerActivity.vod(
+                ctx, a.episodeUrl(ep.id, ep.ext), s.display,
+                "S${ep.season}:E${ep.num} · ${ep.cleanTitle}",
+                ep.image ?: d?.backdrop ?: s.backdrop ?: s.poster, ep.key, s.key, start,
+            )
+        )
+    }
+
+    fun resume(ctx: Context, e: ContinueEntry) {
+        ctx.startActivity(
+            PlayerActivity.vod(ctx, e.url, e.title, e.subtitle, e.poster, e.key, e.titleKey, e.position)
+        )
+    }
+
+    // ---------- Live TV ----------
+
+    fun liveCategories(): List<Category> =
+        listOf(Category(RECENT, "Recently Watched"), Category(ALL, "All Channels")) + liveCats
+
+    fun channelsFor(catId: String): List<Channel> = when (catId) {
+        RECENT -> recentChannels.mapNotNull { channelIndex[it] }
+        ALL -> allChannels
+        else -> channelsByCat[catId].orEmpty()
+    }
+
+    fun onFocusChannel(ch: Channel) {
+        focusedChannel = ch
+        epgJob?.cancel()
+        val fetched = epgFetched[ch.id]
+        if (fetched != null && System.currentTimeMillis() - fetched < 10 * 60_000) return
+        val a = api ?: return
+        epgJob = viewModelScope.launch {
+            delay(350)
+            val list = withContext(Dispatchers.IO) { runCatching { a.shortEpg(ch.id) }.getOrNull() } ?: emptyList()
+            epg[ch.id] = list
+            epgFetched[ch.id] = System.currentTimeMillis()
+        }
+    }
+
+    fun playLive(ctx: Context, list: List<Channel>, index: Int) {
+        if (list.isEmpty()) return
+        prefs.addRecentChannel(list[index].id)
+        val from = (index - 750).coerceAtLeast(0)
+        val to = (from + 1500).coerceAtMost(list.size)
+        val window = list.subList(from, to)
+        ctx.startActivity(
+            PlayerActivity.live(
+                ctx,
+                window.map { it.id }.toIntArray(),
+                ArrayList(window.map { if (it.num > 0) "${it.num}   ${it.name}" else it.name }),
+                index - from,
+            )
+        )
+    }
+
+    fun chooseLiveFormat(format: String) {
+        prefs.setLiveFormat(format, userChosen = true)
+        liveFormat = format
+    }
+}
