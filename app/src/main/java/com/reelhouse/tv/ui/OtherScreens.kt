@@ -9,6 +9,10 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.widthIn
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.foundation.lazy.grid.GridCells
 import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
 import androidx.compose.foundation.lazy.grid.items
@@ -35,20 +39,23 @@ import kotlinx.coroutines.delay
 fun SearchScreen(vm: AppViewModel) {
     val fieldReq = remember { FocusRequester() }
     val results = remember(vm.query, vm.movies, vm.series) { vm.search(vm.query) }
+    val isTv = LocalIsTv.current
     LaunchedEffect(Unit) {
+        if (!isTv) return@LaunchedEffect
         delay(200)
         runCatching { fieldReq.requestFocus() }
     }
     Column(
         Modifier
             .fillMaxSize()
-            .padding(start = 48.dp, end = 48.dp, top = 72.dp)
+            .padding(start = sidePad(), end = sidePad(), top = if (LocalIsTv.current) 72.dp else 60.dp)
     ) {
         OutlinedTextField(
             value = vm.query,
             onValueChange = { vm.query = it },
             modifier = Modifier
-                .width(520.dp)
+                .widthIn(max = 520.dp)
+                .fillMaxWidth()
                 .focusRequester(fieldReq),
             enabled = LocalInteractive.current,
             singleLine = true,
@@ -70,7 +77,7 @@ fun MyListScreen(vm: AppViewModel) {
     Column(
         Modifier
             .fillMaxSize()
-            .padding(start = 48.dp, end = 48.dp, top = 72.dp)
+            .padding(start = sidePad(), end = sidePad(), top = if (LocalIsTv.current) 72.dp else 60.dp)
     ) {
         Text("My List", color = Color.White, fontSize = 26.sp, fontWeight = FontWeight.Bold)
         if (items.isEmpty()) {
@@ -87,14 +94,15 @@ fun MyListScreen(vm: AppViewModel) {
 
 @Composable
 private fun TitleGrid(vm: AppViewModel, titles: List<Title>) {
+    val isTv = LocalIsTv.current
     LazyVerticalGrid(
-        columns = GridCells.Adaptive(118.dp),
-        contentPadding = PaddingValues(vertical = 14.dp, horizontal = 6.dp),
-        horizontalArrangement = Arrangement.spacedBy(16.dp),
-        verticalArrangement = Arrangement.spacedBy(18.dp),
+        columns = GridCells.Adaptive(if (isTv) 118.dp else 100.dp),
+        contentPadding = PaddingValues(vertical = 14.dp, horizontal = if (isTv) 6.dp else 0.dp),
+        horizontalArrangement = Arrangement.spacedBy(if (isTv) 16.dp else 10.dp),
+        verticalArrangement = Arrangement.spacedBy(if (isTv) 18.dp else 12.dp),
     ) {
         items(titles) { t ->
-            PosterCard(t, onClick = { vm.openDetails(t) }, width = 118.dp)
+            PosterCard(t, onClick = { vm.openDetails(t) }, width = if (isTv) 118.dp else null)
         }
     }
 }
@@ -104,7 +112,8 @@ fun SettingsScreen(vm: AppViewModel) {
     Column(
         Modifier
             .fillMaxSize()
-            .padding(start = 48.dp, end = 48.dp, top = 72.dp)
+            .verticalScroll(rememberScrollState())
+            .padding(start = sidePad(), end = sidePad(), top = if (LocalIsTv.current) 72.dp else 60.dp)
     ) {
         Text("Settings", color = Color.White, fontSize = 26.sp, fontWeight = FontWeight.Bold)
         Spacer(Modifier.height(14.dp))
@@ -122,10 +131,12 @@ fun SettingsScreen(vm: AppViewModel) {
             ActionButton(
                 (if (vm.liveFormat == "ts") "✓  " else "") + "MPEG-TS",
                 onClick = { vm.chooseLiveFormat("ts") },
+                compact = !LocalIsTv.current,
             )
             ActionButton(
                 (if (vm.liveFormat == "m3u8") "✓  " else "") + "HLS (m3u8)",
                 onClick = { vm.chooseLiveFormat("m3u8") },
+                compact = !LocalIsTv.current,
             )
         }
         Spacer(Modifier.height(22.dp))

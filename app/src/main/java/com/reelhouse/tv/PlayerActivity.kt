@@ -6,7 +6,9 @@ import android.graphics.Color
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
+import android.view.GestureDetector
 import android.view.Gravity
+import android.view.MotionEvent
 import android.view.KeyEvent
 import android.view.View
 import android.view.ViewGroup
@@ -49,6 +51,7 @@ class PlayerActivity : ComponentActivity() {
     private var usedFallback = false
     private var errored = false
     private var finishedSaved = false
+    private lateinit var gestures: GestureDetector
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -114,6 +117,19 @@ class PlayerActivity : ComponentActivity() {
                 .apply { setMargins(64, 48, 64, 0) }
         )
         setContentView(root)
+
+        gestures = GestureDetector(this, object : GestureDetector.SimpleOnGestureListener() {
+            override fun onFling(e1: MotionEvent?, e2: MotionEvent, velocityX: Float, velocityY: Float): Boolean {
+                if (!live || e1 == null) return false
+                val dy = e2.y - e1.y
+                val dx = e2.x - e1.x
+                if (kotlin.math.abs(dy) > kotlin.math.abs(dx) * 1.5f && kotlin.math.abs(dy) > 120f) {
+                    tune(if (dy < 0) index + 1 else index - 1)
+                    return true
+                }
+                return false
+            }
+        })
 
         onBackPressedDispatcher.addCallback(this, object : OnBackPressedCallback(true) {
             override fun handleOnBackPressed() {
@@ -200,6 +216,11 @@ class PlayerActivity : ComponentActivity() {
         overlay.visibility = View.VISIBLE
         handler.removeCallbacks(hideOverlay)
         if (!sticky) handler.postDelayed(hideOverlay, 3500)
+    }
+
+    override fun dispatchTouchEvent(ev: MotionEvent): Boolean {
+        if (live && ::gestures.isInitialized) gestures.onTouchEvent(ev)
+        return super.dispatchTouchEvent(ev)
     }
 
     override fun dispatchKeyEvent(event: KeyEvent): Boolean {

@@ -16,6 +16,7 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.Text
@@ -45,6 +46,11 @@ import kotlinx.coroutines.delay
 
 @Composable
 fun DetailsScreen(vm: AppViewModel, t: Title) {
+    if (LocalIsTv.current) TvDetails(vm, t) else PhoneDetails(vm, t)
+}
+
+@Composable
+private fun TvDetails(vm: AppViewModel, t: Title) {
     val ctx = LocalContext.current
     val d = vm.details
     val playReq = remember(t.key) { FocusRequester() }
@@ -285,6 +291,196 @@ private fun EpisodeCard(
         Text(meta, color = Palette.Muted, fontSize = 12.sp)
         ep.plot?.let {
             Text(it, color = Palette.Muted, fontSize = 12.sp, maxLines = 2, overflow = TextOverflow.Ellipsis, lineHeight = 16.sp)
+        }
+    }
+}
+
+@Composable
+private fun PhoneDetails(vm: AppViewModel, t: Title) {
+    val ctx = LocalContext.current
+    val d = vm.details
+    var season by remember(t.key) { mutableStateOf<Int?>(null) }
+    val isFav = t.key in vm.favorites
+    val next: Episode? = if (t.kind == Kind.SERIES) vm.nextEpisode(t, d) else null
+
+    Column(
+        Modifier
+            .fillMaxSize()
+            .background(Palette.Bg)
+            .verticalScroll(rememberScrollState())
+            .padding(bottom = 32.dp)
+    ) {
+        Box(
+            Modifier
+                .fillMaxWidth()
+                .aspectRatio(16f / 9f)
+                .background(Palette.Surface)
+        ) {
+            val img = d?.backdrop ?: t.backdrop ?: d?.poster ?: t.poster
+            if (img != null) {
+                AsyncImage(model = img, contentDescription = null, modifier = Modifier.fillMaxSize(), contentScale = ContentScale.Crop)
+            }
+            Box(
+                Modifier
+                    .fillMaxSize()
+                    .background(Brush.verticalGradient(0.6f to Color.Transparent, 1f to Palette.Bg))
+            )
+            FocusBox(
+                onClick = { vm.closeDetails() },
+                modifier = Modifier.padding(12.dp),
+                shape = RoundedCornerShape(50),
+                focusedScale = 1f,
+                outline = false,
+            ) {
+                Text(
+                    "←",
+                    Modifier
+                        .background(Color.Black.copy(alpha = 0.55f))
+                        .padding(horizontal = 14.dp, vertical = 4.dp),
+                    color = Color.White,
+                    fontSize = 22.sp,
+                )
+            }
+        }
+
+        Column(Modifier.padding(horizontal = 16.dp)) {
+            Text(
+                t.display,
+                color = Color.White,
+                fontSize = 24.sp,
+                fontWeight = FontWeight.Black,
+                lineHeight = 28.sp,
+            )
+            Spacer(Modifier.height(4.dp))
+            MetaLine(t, d)
+            Spacer(Modifier.height(14.dp))
+
+            if (t.kind == Kind.MOVIE) {
+                val hasProgress = vm.progress[t.key] != null
+                WideButton(if (hasProgress) "▶  Resume" else "▶  Play", onClick = { vm.playMovie(ctx, t, d, resume = true) }, primary = true)
+                if (hasProgress) {
+                    Spacer(Modifier.height(8.dp))
+                    WideButton("↺  Start Over", onClick = { vm.playMovie(ctx, t, d, resume = false) })
+                }
+            } else {
+                val label = when {
+                    next != null && vm.progress[next.key] != null -> "▶  Resume S${next.season}:E${next.num}"
+                    next != null -> "▶  Play S${next.season}:E${next.num}"
+                    d == null && vm.detailsError == null -> "Loading episodes…"
+                    else -> "No episodes found"
+                }
+                WideButton(label, onClick = { next?.let { vm.playEpisode(ctx, t, it, d, resume = true) } }, primary = true)
+            }
+            Spacer(Modifier.height(8.dp))
+            WideButton(if (isFav) "✓  In My List" else "+  My List", onClick = { vm.toggleFavorite(t.key) })
+
+            Spacer(Modifier.height(14.dp))
+            val plot = d?.plot ?: t.plot
+            Text(
+                plot ?: if (d == null && vm.detailsError == null) "Loading…" else "",
+                color = Palette.Text.copy(alpha = 0.9f),
+                fontSize = 14.sp,
+                lineHeight = 20.sp,
+            )
+            d?.cast?.let {
+                Spacer(Modifier.height(8.dp))
+                Text("Starring: $it", color = Palette.Muted, fontSize = 13.sp, maxLines = 2, overflow = TextOverflow.Ellipsis)
+            }
+            d?.director?.let {
+                Text("Director: $it", color = Palette.Muted, fontSize = 13.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
+            }
+            vm.detailsError?.let {
+                Spacer(Modifier.height(8.dp))
+                Text(it, color = Palette.Accent, fontSize = 14.sp)
+            }
+        }
+
+        if (t.kind == Kind.SERIES && d != null && d.seasons.isNotEmpty()) {
+            val seasons = d.seasons.keys.toList()
+            val current = season ?: next?.season ?: seasons.first()
+            Spacer(Modifier.height(18.dp))
+            LazyRow(
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                contentPadding = PaddingValues(horizontal = 12.dp, vertical = 4.dp),
+            ) {
+                items(seasons) { s ->
+                    Chip(if (s == 0) "Specials" else "Season $s", selected = s == current, onClick = { season = s })
+                }
+            }
+            Spacer(Modifier.height(8.dp))
+            d.seasons[current].orEmpty().forEach { ep ->
+                PhoneEpisodeRow(
+                    ep,
+                    fallbackImage = d.backdrop ?: t.backdrop ?: t.poster,
+                    progress = vm.progress[ep.key]?.let { (p, dur) -> if (dur > 0) p.toFloat() / dur else null },
+                    watched = ep.key in vm.watched,
+                    onClick = { vm.playEpisode(ctx, t, ep, d, resume = true) },
+                )
+            }
+        }
+    }
+}
+
+@Composable
+private fun PhoneEpisodeRow(
+    ep: Episode,
+    fallbackImage: String?,
+    progress: Float?,
+    watched: Boolean,
+    onClick: () -> Unit,
+) {
+    FocusBox(
+        onClick = onClick,
+        modifier = Modifier
+            .fillMaxWidth()
+            .padding(horizontal = 12.dp, vertical = 5.dp),
+        shape = RoundedCornerShape(8.dp),
+        focusedScale = 1f,
+    ) {
+        Row(Modifier.fillMaxWidth().padding(4.dp)) {
+            Box(
+                Modifier
+                    .width(136.dp)
+                    .aspectRatio(16f / 9f)
+                    .background(Palette.Surface, RoundedCornerShape(6.dp))
+            ) {
+                val img = ep.image ?: fallbackImage
+                if (img != null) {
+                    AsyncImage(
+                        model = img,
+                        contentDescription = null,
+                        modifier = Modifier.fillMaxSize(),
+                        contentScale = ContentScale.Crop,
+                        alpha = if (ep.image == null) 0.35f else 1f,
+                    )
+                }
+                Text(
+                    "▶",
+                    Modifier.align(Alignment.Center),
+                    color = Color.White,
+                    fontSize = 18.sp,
+                )
+                if (progress != null && progress > 0f) ProgressBar(progress, Modifier.align(Alignment.BottomCenter))
+            }
+            Spacer(Modifier.width(12.dp))
+            Column(Modifier.weight(1f)) {
+                Text(
+                    "${ep.num}. ${ep.cleanTitle}",
+                    color = Palette.Text,
+                    fontSize = 14.sp,
+                    fontWeight = FontWeight.SemiBold,
+                    maxLines = 2,
+                    overflow = TextOverflow.Ellipsis,
+                )
+                val meta = listOfNotNull(
+                    ep.durationSecs.takeIf { it > 0 }?.let { "${it / 60} min" },
+                    if (watched) "✓ Watched" else null,
+                ).joinToString(" · ")
+                if (meta.isNotEmpty()) Text(meta, color = Palette.Muted, fontSize = 12.sp)
+                ep.plot?.let {
+                    Text(it, color = Palette.Muted, fontSize = 12.sp, maxLines = 2, overflow = TextOverflow.Ellipsis, lineHeight = 16.sp)
+                }
+            }
         }
     }
 }

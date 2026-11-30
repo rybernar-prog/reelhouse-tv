@@ -1,5 +1,8 @@
 package com.reelhouse.tv
 
+import android.app.UiModeManager
+import android.content.pm.PackageManager
+import android.content.res.Configuration
 import android.os.Bundle
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.BackHandler
@@ -16,6 +19,8 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.widthIn
+import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardActions
@@ -58,6 +63,7 @@ import com.reelhouse.tv.ui.FocusMemory
 import com.reelhouse.tv.ui.LiveScreen
 import com.reelhouse.tv.ui.LocalFocusMemory
 import com.reelhouse.tv.ui.LocalInteractive
+import com.reelhouse.tv.ui.LocalIsTv
 import com.reelhouse.tv.ui.MyListScreen
 import com.reelhouse.tv.ui.Palette
 import com.reelhouse.tv.ui.SearchScreen
@@ -70,7 +76,10 @@ class MainActivity : ComponentActivity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        val isTv = (getSystemService(UI_MODE_SERVICE) as UiModeManager).currentModeType == Configuration.UI_MODE_TYPE_TELEVISION ||
+            packageManager.hasSystemFeature(PackageManager.FEATURE_LEANBACK)
         setContent {
+            CompositionLocalProvider(LocalIsTv provides isTv) {
             AppTheme {
                 Box(
                     Modifier
@@ -85,6 +94,7 @@ class MainActivity : ComponentActivity() {
                     }
                 }
             }
+            }
         }
     }
 
@@ -98,12 +108,13 @@ class MainActivity : ComponentActivity() {
 private fun MainScreen(vm: AppViewModel) {
     val memory = remember { FocusMemory() }
     val detailsOpen = vm.detailsFor != null
+    val isTv = LocalIsTv.current
 
     BackHandler(enabled = detailsOpen) { vm.closeDetails() }
     BackHandler(enabled = !detailsOpen && vm.tab != Tab.HOME) { vm.tab = Tab.HOME }
 
     LaunchedEffect(detailsOpen) {
-        if (!detailsOpen) {
+        if (!detailsOpen && isTv) {
             delay(80)
             runCatching { memory.last?.requestFocus() }
         }
@@ -126,7 +137,7 @@ private fun MainScreen(vm: AppViewModel) {
                         Tab.SETTINGS -> SettingsScreen(vm)
                     }
                 }
-                TopBar(vm.tab) { vm.tab = it }
+                if (isTv) TopBar(vm.tab) { vm.tab = it } else PhoneTopBar(vm.tab) { vm.tab = it }
             }
             vm.detailsFor?.let { DetailsScreen(vm, it) }
         }
@@ -178,6 +189,36 @@ private fun TopBar(current: Tab, onSelect: (Tab) -> Unit) {
 }
 
 @Composable
+private fun PhoneTopBar(current: Tab, onSelect: (Tab) -> Unit) {
+    Row(
+        Modifier
+            .fillMaxWidth()
+            .background(Brush.verticalGradient(listOf(Palette.Bg.copy(alpha = 0.95f), Palette.Bg.copy(alpha = 0.6f), Color.Transparent)))
+            .horizontalScroll(rememberScrollState())
+            .padding(start = 16.dp, end = 16.dp, top = 10.dp, bottom = 12.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(2.dp),
+    ) {
+        Text("R", color = Palette.Accent, fontSize = 26.sp, fontWeight = FontWeight.Black)
+        Spacer(Modifier.width(10.dp))
+        Tab.entries.forEach { t ->
+            val selected = t == current
+            FocusBox(onClick = { onSelect(t) }, shape = RoundedCornerShape(50), focusedScale = 1f, outline = false) {
+                Text(
+                    t.label,
+                    Modifier
+                        .background(if (selected) Color.White.copy(alpha = 0.16f) else Color.Transparent)
+                        .padding(horizontal = 12.dp, vertical = 6.dp),
+                    color = if (selected) Color.White else Palette.Text.copy(alpha = 0.75f),
+                    fontSize = 14.sp,
+                    fontWeight = if (selected) FontWeight.Bold else FontWeight.Medium,
+                )
+            }
+        }
+    }
+}
+
+@Composable
 private fun LoginScreen(vm: AppViewModel) {
     var server by rememberSaveable { mutableStateOf("") }
     var user by rememberSaveable { mutableStateOf("") }
@@ -185,8 +226,10 @@ private fun LoginScreen(vm: AppViewModel) {
     val focus = LocalFocusManager.current
     val first = remember { FocusRequester() }
     val submit = { vm.login(server, user, pass) }
+    val isTv = LocalIsTv.current
 
     LaunchedEffect(Unit) {
+        if (!isTv) return@LaunchedEffect
         delay(200)
         runCatching { first.requestFocus() }
     }
@@ -194,12 +237,13 @@ private fun LoginScreen(vm: AppViewModel) {
     Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
         Column(
             Modifier
-                .width(540.dp)
+                .widthIn(max = 540.dp)
+                .fillMaxWidth()
                 .verticalScroll(rememberScrollState())
-                .padding(vertical = 24.dp),
+                .padding(horizontal = 24.dp, vertical = 24.dp),
             horizontalAlignment = Alignment.CenterHorizontally,
         ) {
-            Text("REELHOUSE", color = Palette.Accent, fontSize = 40.sp, fontWeight = FontWeight.Black, letterSpacing = 5.sp)
+            Text("REELHOUSE", color = Palette.Accent, fontSize = 36.sp, fontWeight = FontWeight.Black, letterSpacing = 4.sp)
             Spacer(Modifier.height(6.dp))
             Text("Sign in with your Xtream Codes details", color = Palette.Muted, fontSize = 16.sp)
             Spacer(Modifier.height(22.dp))
@@ -270,7 +314,9 @@ private fun LoadingScreen() {
 @Composable
 private fun ErrorScreen(message: String, onRetry: () -> Unit, onSignOut: () -> Unit) {
     val first = remember { FocusRequester() }
+    val isTv = LocalIsTv.current
     LaunchedEffect(Unit) {
+        if (!isTv) return@LaunchedEffect
         delay(200)
         runCatching { first.requestFocus() }
     }

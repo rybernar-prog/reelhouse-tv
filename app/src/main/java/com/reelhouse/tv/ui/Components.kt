@@ -74,6 +74,13 @@ fun AppTheme(content: @Composable () -> Unit) {
 /** False while an overlay (the details page) is open, so cards underneath can't take focus. */
 val LocalInteractive = compositionLocalOf { true }
 
+/** True on a TV (remote control), false on phones and tablets (touch). */
+val LocalIsTv = staticCompositionLocalOf { true }
+
+/** Horizontal page margin: roomy on TV, tight on a phone. */
+@Composable
+fun sidePad(): Dp = if (LocalIsTv.current) 48.dp else 16.dp
+
 /** Remembers the last browse card that had focus, so Back from a details page lands on it again. */
 class FocusMemory {
     var last: FocusRequester? = null
@@ -145,7 +152,7 @@ fun PosterCard(
     t: Title,
     onClick: () -> Unit,
     modifier: Modifier = Modifier,
-    width: Dp = 112.dp,
+    width: Dp? = 112.dp,
     progress: Float? = null,
     requester: FocusRequester? = null,
     onFocus: () -> Unit = {},
@@ -153,7 +160,7 @@ fun PosterCard(
     FocusBox(
         onClick = onClick,
         modifier = modifier
-            .width(width)
+            .then(if (width != null) Modifier.width(width) else Modifier.fillMaxWidth())
             .aspectRatio(2f / 3f),
         requester = requester,
         rememberFocus = true,
@@ -193,8 +200,9 @@ fun ContinueCard(
     onClick: () -> Unit,
     requester: FocusRequester? = null,
     onFocus: () -> Unit = {},
+    width: Dp = 232.dp,
 ) {
-    Column(Modifier.width(232.dp)) {
+    Column(Modifier.width(width)) {
         FocusBox(
             onClick = onClick,
             modifier = Modifier
@@ -254,6 +262,7 @@ fun ActionButton(
     primary: Boolean = false,
     requester: FocusRequester? = null,
     onFocus: () -> Unit = {},
+    compact: Boolean = false,
 ) {
     FocusBox(
         onClick = onClick,
@@ -273,10 +282,11 @@ fun ActionButton(
                         else -> Color.White.copy(alpha = 0.14f)
                     }
                 )
-                .padding(horizontal = 22.dp, vertical = 11.dp),
+                .padding(horizontal = if (compact) 14.dp else 22.dp, vertical = if (compact) 9.dp else 11.dp),
             color = if (focused) Color.Black else Color.White,
             fontWeight = FontWeight.SemiBold,
-            fontSize = 16.sp,
+            fontSize = if (compact) 14.sp else 16.sp,
+            maxLines = 1,
         )
     }
 }
@@ -308,6 +318,29 @@ fun Chip(label: String, selected: Boolean, onClick: () -> Unit, onFocus: () -> U
             },
             fontWeight = if (selected || focused) FontWeight.Bold else FontWeight.Medium,
             fontSize = 15.sp,
+        )
+    }
+}
+
+/** Full-width button used on phones (Netflix mobile style). */
+@Composable
+fun WideButton(label: String, onClick: () -> Unit, primary: Boolean = false) {
+    FocusBox(
+        onClick = onClick,
+        modifier = Modifier.fillMaxWidth(),
+        shape = RoundedCornerShape(8.dp),
+        focusedScale = 1f,
+    ) {
+        Text(
+            label,
+            Modifier
+                .fillMaxWidth()
+                .background(if (primary) Color.White else Palette.Surface2)
+                .padding(vertical = 12.dp),
+            color = if (primary) Color.Black else Color.White,
+            fontWeight = FontWeight.Bold,
+            fontSize = 16.sp,
+            textAlign = TextAlign.Center,
         )
     }
 }

@@ -28,6 +28,8 @@ import kotlinx.coroutines.async
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Semaphore
+import kotlinx.coroutines.sync.withPermit
 import kotlinx.coroutines.withContext
 import org.json.JSONObject
 import java.net.SocketTimeoutException
@@ -434,6 +436,20 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
             epg[ch.id] = list
             epgFetched[ch.id] = System.currentTimeMillis()
         }
+    }
+
+    private val epgGate = Semaphore(3)
+
+    /** Loads now/next for a channel that's on screen (phone list). Cancelled if it scrolls away first. */
+    suspend fun ensureEpg(ch: Channel) {
+        val fetched = epgFetched[ch.id]
+        if (fetched != null && System.currentTimeMillis() - fetched < 10 * 60_000) return
+        val a = api ?: return
+        val list = epgGate.withPermit {
+            withContext(Dispatchers.IO) { runCatching { a.shortEpg(ch.id) }.getOrNull() }
+        } ?: emptyList()
+        epg[ch.id] = list
+        epgFetched[ch.id] = System.currentTimeMillis()
     }
 
     fun playLive(ctx: Context, list: List<Channel>, index: Int) {

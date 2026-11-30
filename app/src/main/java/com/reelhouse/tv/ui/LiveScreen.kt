@@ -16,6 +16,7 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.lazy.rememberLazyListState
@@ -42,9 +43,14 @@ import com.reelhouse.tv.data.EpgEntry
 import kotlinx.coroutines.delay
 import java.util.Date
 
-/** TiviMate-style live TV: groups on the left, channels in the middle, now/next guide on the right. */
 @Composable
 fun LiveScreen(vm: AppViewModel) {
+    if (LocalIsTv.current) TvLive(vm) else PhoneLive(vm)
+}
+
+/** TiviMate-style live TV: groups on the left, channels in the middle, now/next guide on the right. */
+@Composable
+private fun TvLive(vm: AppViewModel) {
     val ctx = LocalContext.current
     val cats = remember(vm.liveCats) { vm.liveCategories() }
     val channels = vm.channelsFor(vm.liveCat)
@@ -299,5 +305,109 @@ private fun GuidePanel(vm: AppViewModel) {
             color = Palette.Muted.copy(alpha = 0.7f),
             fontSize = 12.sp,
         )
+    }
+}
+
+/** Phone live TV: group chips across the top, a full-width channel list with what's on now. */
+@Composable
+private fun PhoneLive(vm: AppViewModel) {
+    val ctx = LocalContext.current
+    val cats = remember(vm.liveCats) { vm.liveCategories() }
+    val channels = vm.channelsFor(vm.liveCat)
+    val listState = rememberLazyListState()
+    LaunchedEffect(vm.liveCat) { listState.scrollToItem(0) }
+
+    Column(
+        Modifier
+            .fillMaxSize()
+            .padding(top = 56.dp)
+    ) {
+        LazyRow(
+            contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp),
+            horizontalArrangement = Arrangement.spacedBy(6.dp),
+        ) {
+            items(cats) { c -> Chip(c.name, selected = c.id == vm.liveCat, onClick = { vm.liveCat = c.id }) }
+        }
+        if (channels.isEmpty()) {
+            Text(
+                if (vm.liveCat == com.reelhouse.tv.RECENT) "Channels you watch will show up here." else "No channels in this group.",
+                Modifier.padding(16.dp),
+                color = Palette.Muted,
+                fontSize = 15.sp,
+            )
+        }
+        LazyColumn(
+            state = listState,
+            modifier = Modifier.fillMaxSize(),
+            contentPadding = PaddingValues(horizontal = 12.dp, vertical = 8.dp),
+            verticalArrangement = Arrangement.spacedBy(6.dp),
+        ) {
+            itemsIndexed(channels) { i, ch ->
+                LaunchedEffect(ch.id) {
+                    delay(400)
+                    vm.ensureEpg(ch)
+                }
+                PhoneChannelRow(ch, vm.epg[ch.id], onClick = { vm.playLive(ctx, channels, i) })
+            }
+        }
+    }
+}
+
+@Composable
+private fun PhoneChannelRow(ch: Channel, guide: List<EpgEntry>?, onClick: () -> Unit) {
+    val ctx = LocalContext.current
+    val fmt = remember { DateFormat.getTimeFormat(ctx) }
+    val now = guide?.let { nowOf(it) }
+    FocusBox(
+        onClick = onClick,
+        modifier = Modifier.fillMaxWidth(),
+        shape = RoundedCornerShape(8.dp),
+        focusedScale = 1f,
+    ) {
+        Column(
+            Modifier
+                .fillMaxWidth()
+                .background(Palette.Surface.copy(alpha = 0.8f))
+        ) {
+            Row(
+                Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 10.dp, vertical = 9.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Box(Modifier.size(width = 58.dp, height = 36.dp), contentAlignment = Alignment.Center) {
+                    if (!ch.logo.isNullOrBlank()) {
+                        AsyncImage(model = ch.logo, contentDescription = null, modifier = Modifier.fillMaxSize(), contentScale = ContentScale.Fit)
+                    }
+                }
+                Spacer(Modifier.width(12.dp))
+                Column(Modifier.weight(1f)) {
+                    Text(
+                        (if (ch.num > 0) "${ch.num}  " else "") + ch.name,
+                        color = Palette.Text,
+                        fontSize = 15.sp,
+                        fontWeight = FontWeight.SemiBold,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                    Text(
+                        when {
+                            now != null -> "${fmt.format(Date(now.start))}  ${now.title}"
+                            guide == null -> " "
+                            else -> "No guide info"
+                        },
+                        color = Palette.Muted,
+                        fontSize = 12.sp,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                }
+                Text("▶", color = Palette.Muted, fontSize = 16.sp, modifier = Modifier.padding(start = 8.dp))
+            }
+            if (now != null) {
+                val span = (now.end - now.start).coerceAtLeast(1)
+                ProgressBar((System.currentTimeMillis() - now.start).toFloat() / span, Modifier.height(2.dp))
+            }
+        }
     }
 }
